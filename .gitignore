@@ -30,3 +30,6 @@ dist-ssr
 .wrangler-dryrun
 .vercel
 
+
+.vercel
+.env*

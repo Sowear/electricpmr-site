@@ -80,13 +80,12 @@ VITE_API_BASE_URL=
 
 `wrangler.toml` уже содержит:
 - `DB` — D1 database binding
-- `WORK_EXAMPLES_BUCKET` — R2 bucket binding
 - `APP_BASE_URL`
 - `SESSION_TTL_DAYS`
 
 Локальный запуск worker:
 
-1. Подготовьте D1 и R2.
+1. Подготовьте D1 и приватный bucket Backblaze B2. R2 binding не требуется.
 2. Примените схему:
 
 ```bash
@@ -100,6 +99,8 @@ npx wrangler dev
 ```
 
 По умолчанию worker доступен на `http://127.0.0.1:8787`.
+
+Для примеров работ задайте B2-переменные Worker через `wrangler secret put`; полный список команд и требования к приватному bucket находятся в [cloudflare/README.md](cloudflare/README.md).
 
 4. Для работы фронтенда через worker добавьте в `.env`:
 

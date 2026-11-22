@@ -1,3 +1,11 @@
+import {
+  DeleteObjectCommand,
+  GetObjectCommand,
+  PutObjectCommand,
+  S3Client,
+  S3ServiceException,
+} from "@aws-sdk/client-s3";
+
 type QueryFilter =
   | { op: "eq" | "gte" | "lte"; column: string; value: unknown }
   | { op: "in"; column: string; value: unknown[] }
@@ -25,7 +33,11 @@ type SessionContext = {
 
 type Env = {
   DB: D1Database;
-  WORK_EXAMPLES_BUCKET?: R2Bucket;
+  B2_ENDPOINT?: string;
+  B2_REGION?: string;
+  B2_BUCKET?: string;
+  B2_KEY_ID?: string;
+  B2_APPLICATION_KEY?: string;
   APP_BASE_URL?: string;
   REQUEST_EMAIL_WEBHOOK_URL?: string;
   REQUEST_EMAIL_WEBHOOK_TOKEN?: string;
@@ -2285,11 +2297,71 @@ const handleFunction = async (
   return textError("Unknown function", 404);
 };
 
-const getBucket = (env: Env, bucket: string) => {
-  if (bucket === "work-examples") {
-    return env.WORK_EXAMPLES_BUCKET;
-  }
-  return undefined;
+const MAX_WORK_EXAMPLE_IMAGE_BYTES = 5 * 1024 * 1024;
+const WORK_EXAMPLE_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+const WORK_EXAMPLE_IMAGE_EXTENSIONS = new Set(["jpg", "jpeg", "png", "webp"]);
+
+const getWorkExamplesStorage = (env: Env, bucket: string) => {
+  if (bucket !== "work-examples") return null;
+
+  const endpoint = env.B2_ENDPOINT?.trim();
+  const region = env.B2_REGION?.trim();
+  const bucketName = env.B2_BUCKET?.trim();
+  const keyId = env.B2_KEY_ID?.trim();
+  const applicationKey = env.B2_APPLICATION_KEY?.trim();
+
+  if (!endpoint || !region || !bucketName || !keyId || !applicationKey) return null;
+
+  return {
+    bucketName,
+    client: new S3Client({
+      endpoint,
+      region,
+      forcePathStyle: true,
+      credentials: {
+        accessKeyId: keyId,
+        secretAccessKey: applicationKey,
+      },
+    }),
+  };
+};
+
+const getWorkExampleObjectPath = (path: string): string | null => {
+  const normalized = safePath(path);
+  if (!normalized || normalized.length > 1024 || /[\0\r\n]/.test(normalized)) return null;
+  return normalized.startsWith("before/") || normalized.startsWith("after/") ? normalized : null;
+};
+
+const getImageExtension = (name: string) => name.split(".").pop()?.toLowerCase() || "";
+
+const getImageContentType = (file: File): string | null => {
+  const extension = getImageExtension(file.name);
+  if (!WORK_EXAMPLE_IMAGE_EXTENSIONS.has(extension)) return null;
+
+  if (file.type && !WORK_EXAMPLE_IMAGE_TYPES.has(file.type)) return null;
+  if (file.type) return file.type;
+
+  return extension === "png" ? "image/png" : extension === "webp" ? "image/webp" : "image/jpeg";
+};
+
+const getImageCacheControl = (requested: string | null): string => {
+  const seconds = Number.parseInt(requested || "3600", 10);
+  const maxAge = Number.isFinite(seconds) ? Math.min(Math.max(seconds, 0), 31_536_000) : 3600;
+  return `public, max-age=${maxAge}`;
+};
+
+const isObjectNotFound = (error: unknown) =>
+  error instanceof S3ServiceException &&
+  (error.$metadata.httpStatusCode === 404 || error.name === "NoSuchKey" || error.name === "NotFound");
+
+const storageError = (error: unknown, fallback: string) => {
+  if (isObjectNotFound(error)) return textError("Not found", 404);
+  console.error("B2 storage operation failed", {
+    name: error instanceof Error ? error.name : "UnknownError",
+    message: error instanceof Error ? error.message : undefined,
+    status: error instanceof S3ServiceException ? error.$metadata.httpStatusCode : undefined,
+  });
+  return textError(fallback, 502);
 };
 
 const handleStorageUpload = async (
@@ -2302,8 +2374,8 @@ const handleStorageUpload = async (
     return textError("Forbidden", session ? 403 : 401);
   }
 
-  const bucket = getBucket(env, bucketName);
-  if (!bucket) return textError("Bucket is not configured", 500);
+  const storage = getWorkExamplesStorage(env, bucketName);
+  if (!storage) return textError("Storage is not configured", 500);
 
   const url = new URL(request.url);
   const path = url.searchParams.get("path");
@@ -2315,13 +2387,27 @@ const handleStorageUpload = async (
     return textError("file is required", 400);
   }
 
-  const objectPath = safePath(path);
-  await bucket.put(objectPath, await file.arrayBuffer(), {
-    httpMetadata: {
-      contentType: file.type || "application/octet-stream",
-      cacheControl: url.searchParams.get("cacheControl") || "3600",
-    },
-  });
+  const objectPath = getWorkExampleObjectPath(path);
+  if (!objectPath) return textError("Invalid file path", 400);
+
+  if (file.size === 0 || file.size > MAX_WORK_EXAMPLE_IMAGE_BYTES) {
+    return textError("File size must be between 1 byte and 5 MB", 400);
+  }
+
+  const contentType = getImageContentType(file);
+  if (!contentType) return textError("Only JPG, PNG, and WebP images are allowed", 400);
+
+  try {
+    await storage.client.send(new PutObjectCommand({
+      Bucket: storage.bucketName,
+      Key: objectPath,
+      Body: await file.arrayBuffer(),
+      ContentType: contentType,
+      CacheControl: getImageCacheControl(url.searchParams.get("cacheControl")),
+    }));
+  } catch (error) {
+    return storageError(error, "Failed to upload file");
+  }
 
   return json({ data: { path: objectPath } });
 };
@@ -2336,35 +2422,53 @@ const handleStorageRemove = async (
     return textError("Forbidden", session ? 403 : 401);
   }
 
-  const bucket = getBucket(env, bucketName);
-  if (!bucket) return textError("Bucket is not configured", 500);
+  const storage = getWorkExamplesStorage(env, bucketName);
+  if (!storage) return textError("Storage is not configured", 500);
 
   const body = await parseJsonBody(request);
   const paths = Array.isArray(body.paths) ? body.paths.map((path: unknown) => String(path)) : [];
-  await Promise.all(
-    paths
-      .map((path) => safePath(path))
-      .filter(Boolean)
-      .map((path) => bucket.delete(path)),
-  );
+  if (paths.length > 100) return textError("Too many files", 400);
+
+  const objectPaths = paths.map(getWorkExampleObjectPath).filter((path): path is string => Boolean(path));
+  if (objectPaths.length !== paths.length) return textError("Invalid file path", 400);
+
+  try {
+    await Promise.all(objectPaths.map((Key) => storage.client.send(new DeleteObjectCommand({
+      Bucket: storage.bucketName,
+      Key,
+    }))));
+  } catch (error) {
+    return storageError(error, "Failed to delete file");
+  }
 
   return json({ data: true });
 };
 
 const handlePublicFile = async (env: Env, bucketName: string, objectPath: string) => {
-  const bucket = getBucket(env, bucketName);
-  if (!bucket) return textError("Bucket is not configured", 500);
+  const storage = getWorkExamplesStorage(env, bucketName);
+  if (!storage) return textError("Storage is not configured", 500);
 
-  const object = await bucket.get(safePath(objectPath));
-  if (!object) {
-    return new Response("Not found", { status: 404 });
+  const key = getWorkExampleObjectPath(objectPath);
+  if (!key) return new Response("Not found", { status: 404 });
+
+  try {
+    const object = await storage.client.send(new GetObjectCommand({
+      Bucket: storage.bucketName,
+      Key: key,
+    }));
+    if (!object.Body) return new Response("Not found", { status: 404 });
+
+    const headers = new Headers();
+    headers.set("Content-Type", object.ContentType || "application/octet-stream");
+    headers.set("Cache-Control", object.CacheControl || "public, max-age=3600");
+    if (object.ContentLength !== undefined) headers.set("Content-Length", String(object.ContentLength));
+    if (object.ETag) headers.set("ETag", object.ETag);
+
+    return new Response(object.Body.transformToWebStream(), { headers });
+  } catch (error) {
+    if (isObjectNotFound(error)) return new Response("Not found", { status: 404 });
+    return storageError(error, "Failed to read file");
   }
-
-  const headers = new Headers();
-  object.writeHttpMetadata(headers);
-  headers.set("Cache-Control", "public, max-age=3600");
-
-  return new Response(object.body, { headers });
 };
 
 export default {

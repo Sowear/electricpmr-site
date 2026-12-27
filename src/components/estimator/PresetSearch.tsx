@@ -3,8 +3,9 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { Search, Plus, Package, Star, History, Zap, Wrench, Loader2, Edit2, Trash2 } from "lucide-react";
+import { Search, Plus, Package, Star, History, Zap, Wrench, Loader2, Edit2, Trash2, Globe2 } from "lucide-react";
 import { LineItemPreset } from "@/types/estimator";
+import { useDebounce } from "@/hooks/useDebounce";
 
 const LS_FAVORITES_KEY = "estimate_catalog_favorites";
 const LS_HISTORY_KEY = "estimate_catalog_history";
@@ -18,6 +19,12 @@ interface PresetSearchProps {
   onAddNew?: () => void;
   onEditPreset?: (preset: LineItemPreset) => void;
   onDeletePreset?: (id: string) => void;
+  maxResults?: number;
+  onMarketCheck?: (preset: LineItemPreset) => void;
+  isMarketCheckingId?: string | null;
+  selectedMarketIds?: string[];
+  onToggleMarketCheck?: (preset: LineItemPreset) => void;
+  marketSelectionDisabled?: boolean;
 }
 
 const CATEGORY_LABELS: Record<string, string> = {
@@ -88,6 +95,35 @@ const RELATED_PRESET_HINTS: Array<{ trigger: string; related: string[] }> = [
 
 const normalize = (value: string) => value.toLowerCase().replace(/ё/g, "е").trim();
 
+const stemToken = (value: string) => {
+  const token = normalize(value);
+  const suffixes = ["иями", "ями", "ами", "ого", "его", "ому", "ему", "ыми", "ими", "ение", "ения", "ать", "ять", "ить", "еть", "ться", "тся", "ую", "юю", "ая", "яя", "ое", "ее", "ые", "ие", "ый", "ий", "ой", "ей", "ов", "ев", "ам", "ям", "ом", "ем", "а", "я", "ы", "и", "е", "у", "ю", "ь", "й"];
+  if (token.length < 5) return token;
+  for (const suffix of suffixes) {
+    if (token.endsWith(suffix) && token.length - suffix.length >= 4) return token.slice(0, -suffix.length);
+  }
+  return token;
+};
+
+const isOneEditAway = (left: string, right: string) => {
+  if (Math.abs(left.length - right.length) > 1 || Math.min(left.length, right.length) < 4) return false;
+  let i = 0;
+  let j = 0;
+  let edits = 0;
+  while (i < left.length && j < right.length) {
+    if (left[i] === right[j]) {
+      i++;
+      j++;
+      continue;
+    }
+    if (++edits > 1) return false;
+    if (left.length > right.length) i++;
+    else if (right.length > left.length) j++;
+    else { i++; j++; }
+  }
+  return edits + Number(i < left.length || j < right.length) <= 1;
+};
+
 const getTokenVariants = (token: string) => {
   const normalizedToken = normalize(token);
   const corrected = MISSPELLINGS[normalizedToken] || normalizedToken;
@@ -129,20 +165,57 @@ const getComplexityBadge = (complexity?: "low" | "medium" | "high") => {
   return "Низкая";
 };
 
-const scorePreset = (preset: LineItemPreset, tokens: string[]) => {
-  if (!tokens.length) return preset.popularity_score || 0;
+type PresetMatch = { score: number; label: string };
 
-  const name = normalize(preset.name);
-  const tags = normalize((preset.tags || []).join(" "));
-  const description = normalize(preset.description || "");
+const matchTokenToText = (token: string, text: string) => {
+  const normalizedText = normalize(text);
+  const variants = getTokenVariants(token);
+  if (variants.some((variant) => normalizedText.includes(variant))) return "exact" as const;
+  const textTokens = normalizedText.match(/[а-яa-z0-9]+/g) || [];
+  const queryStem = stemToken(token);
+  if (textTokens.some((candidate) => {
+    const candidateStem = stemToken(candidate);
+    return candidateStem === queryStem || candidateStem.startsWith(queryStem) || queryStem.startsWith(candidateStem);
+  })) return "stem" as const;
+  if (textTokens.some((candidate) => variants.some((variant) => isOneEditAway(candidate, variant)))) return "fuzzy" as const;
+  return null;
+};
 
-  return tokens.reduce((sum, token) => {
-    const variants = getTokenVariants(token);
-    if (variants.some((variant) => name.includes(variant))) return sum + 8;
-    if (variants.some((variant) => tags.includes(variant))) return sum + 5;
-    if (variants.some((variant) => description.includes(variant))) return sum + 3;
-    return sum;
-  }, preset.popularity_score || 0);
+const getPresetMatch = (preset: LineItemPreset, tokens: string[]): PresetMatch | null => {
+  if (!tokens.length) return { score: preset.popularity_score || 0, label: "" };
+  const fields = [
+    { label: "названию", value: preset.name, weight: 12 },
+    { label: "синониму", value: (preset.synonyms || []).join(" "), weight: 10 },
+    { label: "тегу", value: (preset.tags || []).join(" "), weight: 7 },
+    { label: "описанию", value: `${preset.description || ""} ${preset.category || ""}`, weight: 4 },
+  ];
+  let score = 0;
+  let primaryLabel = "похожему написанию";
+  let primaryWeight = -1;
+  let hadFuzzyMatch = false;
+
+  for (const token of tokens) {
+    let best: { field: (typeof fields)[number]; kind: "exact" | "stem" | "fuzzy" } | null = null;
+    let bestScore = -1;
+    for (const field of fields) {
+      const kind = matchTokenToText(token, field.value);
+      if (!kind) continue;
+      const candidateScore = field.weight + (kind === "fuzzy" ? -3 : kind === "stem" ? -1 : 0);
+      if (candidateScore > bestScore) {
+        best = { field, kind };
+        bestScore = candidateScore;
+      }
+    }
+    if (!best) return null;
+    score += bestScore;
+    hadFuzzyMatch ||= best.kind === "fuzzy";
+    if (best.field.weight > primaryWeight) {
+      primaryWeight = best.field.weight;
+      primaryLabel = best.field.label;
+    }
+  }
+  score += Math.min(2, (preset.popularity_score || 0) / 5);
+  return { score, label: hadFuzzyMatch ? "похожему написанию" : primaryLabel };
 };
 
 const highlightMatch = (text: string, query: string) => {
@@ -164,13 +237,14 @@ const highlightMatch = (text: string, query: string) => {
   );
 };
 
-const PresetSearch = ({ presets, isLoading, isError, errorMessage, onSelect, onAddNew, onEditPreset, onDeletePreset }: PresetSearchProps) => {
+const PresetSearch = ({ presets, isLoading, isError, errorMessage, onSelect, onAddNew, onEditPreset, onDeletePreset, maxResults, onMarketCheck, isMarketCheckingId, selectedMarketIds = [], onToggleMarketCheck, marketSelectionDisabled }: PresetSearchProps) => {
   const [searchQuery, setSearchQuery] = useState("");
+  const stableSearchQuery = useDebounce(searchQuery, 300);
   const [activeFilter, setActiveFilter] = useState<FilterKey>("all");
   const [favorites, setFavorites] = useState<string[]>(() => readFromLS(LS_FAVORITES_KEY));
   const [history, setHistory] = useState<string[]>(() => readFromLS(LS_HISTORY_KEY));
 
-  const tokens = useMemo(() => normalize(searchQuery).split(/\s+/).filter(Boolean), [searchQuery]);
+  const tokens = useMemo(() => normalize(stableSearchQuery).split(/\s+/).filter(Boolean), [stableSearchQuery]);
 
   const relatedNames = useMemo(() => {
     if (!tokens.length) return [] as string[];
@@ -186,19 +260,10 @@ const PresetSearch = ({ presets, isLoading, isError, errorMessage, onSelect, onA
   }, [tokens]);
 
   const filteredPresets = useMemo(() => {
-    const query = normalize(searchQuery);
-
     return presets
-      .filter((preset) => {
-        const haystack = normalize(
-          `${preset.name} ${preset.description || ""} ${(preset.tags || []).join(" ")} ${(preset.synonyms || []).join(" ")}`,
-        );
-
-        const matchesSearch =
-          !query ||
-          tokens.every((token) => getTokenVariants(token).some((variant) => haystack.includes(variant)));
-
-        if (!matchesSearch) return false;
+      .map((preset) => ({ preset, match: getPresetMatch(preset, tokens) }))
+      .filter(({ preset, match }) => {
+        if (tokens.length && !match) return false;
 
         if (activeFilter === "all") return true;
         if (activeFilter === "favorites") return favorites.includes(preset.id);
@@ -207,11 +272,14 @@ const PresetSearch = ({ presets, isLoading, isError, errorMessage, onSelect, onA
         return preset.category_key === activeFilter;
       })
       .sort((a, b) => {
-        const relatedBoostA = relatedNames.includes(a.name) ? 5 : 0;
-        const relatedBoostB = relatedNames.includes(b.name) ? 5 : 0;
-        return scorePreset(b, tokens) + relatedBoostB - (scorePreset(a, tokens) + relatedBoostA);
-      });
-  }, [activeFilter, favorites, history, presets, relatedNames, searchQuery, tokens]);
+        const relatedBoostA = relatedNames.includes(a.preset.name) ? 5 : 0;
+        const relatedBoostB = relatedNames.includes(b.preset.name) ? 5 : 0;
+        return (b.match?.score || 0) + relatedBoostB - ((a.match?.score || 0) + relatedBoostA);
+      })
+      .map(({ preset }) => preset);
+  }, [activeFilter, favorites, history, presets, relatedNames, tokens]);
+
+  const visiblePresets = maxResults && tokens.length ? filteredPresets.slice(0, maxResults) : filteredPresets;
 
   const suggestions = useMemo(() => {
     if (!searchQuery) {
@@ -306,13 +374,19 @@ const PresetSearch = ({ presets, isLoading, isError, errorMessage, onSelect, onA
                 </Button>
               )}
             </div>
-          ) : filteredPresets.length > 0 ? (
+          ) : visiblePresets.length > 0 ? (
             <>
+              {maxResults && tokens.length > 0 && (
+                <p className="mb-2 text-xs text-muted-foreground">
+                  Показано до {maxResults} наиболее подходящих совпадений по названию, синонимам, тегам и похожему написанию.
+                </p>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-3 pr-4 pb-4">
-                {filteredPresets.map((preset) => {
+                {visiblePresets.map((preset) => {
                   const market = computeMarketRange(preset);
                   const isFavorite = favorites.includes(preset.id);
                   const isSpecial = preset.category_key === "additional";
+                  const match = getPresetMatch(preset, tokens);
 
                   return (
                     <button
@@ -370,6 +444,41 @@ const PresetSearch = ({ presets, isLoading, isError, errorMessage, onSelect, onA
                         </div>
 
                         <p className="text-sm text-muted-foreground leading-5">{highlightMatch(preset.description || "", searchQuery)}</p>
+                        {searchQuery && match?.label && <p className="text-[11px] text-muted-foreground">Совпадение по {match.label}</p>}
+                        {onMarketCheck && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="mt-1 h-8 w-fit px-2 text-xs"
+                            disabled={Boolean(isMarketCheckingId)}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              onMarketCheck(preset);
+                            }}
+                          >
+                            {isMarketCheckingId === preset.id
+                              ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                              : <Globe2 className="mr-1.5 h-3.5 w-3.5" />}
+                            Сверить с рынком
+                          </Button>
+                        )}
+                        {onToggleMarketCheck && (
+                          <label
+                            className={`mt-1 flex w-fit items-center gap-2 rounded-md border px-2 py-1.5 text-xs ${marketSelectionDisabled ? "opacity-50" : "cursor-pointer hover:bg-muted/60"}`}
+                            onClick={(event) => event.stopPropagation()}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={selectedMarketIds.includes(preset.id)}
+                            disabled={Boolean(marketSelectionDisabled && !selectedMarketIds.includes(preset.id))}
+                              aria-label={`Выбрать ${preset.name} для массовой сверки цен`}
+                              className="h-4 w-4 accent-primary"
+                              onChange={() => onToggleMarketCheck(preset)}
+                            />
+                            Для массовой сверки
+                          </label>
+                        )}
 
                         <div className="space-y-1 text-sm mt-auto">
                           <div className="flex justify-between">

@@ -25,7 +25,8 @@ import {
   Settings,
   Eye,
   Plus,
-  Bot
+  Bot,
+  Copy,
 } from "lucide-react";
 import { useEstimate, useUpdateEstimate } from "@/hooks/useEstimates";
 import {
@@ -57,6 +58,8 @@ type AIEstimateContext = {
     summary?: string;
     completedWork?: string[];
     questions?: string[];
+    materialsEstimate?: Array<{ name: string; quantity: number | null; unit: string; quantity_basis?: string; reason?: string }>;
+    technicalWarnings?: Array<{ title: string; message: string; evidence?: string }>;
   };
 };
 
@@ -100,6 +103,8 @@ const EstimateEditor = () => {
   const [isSaving, setIsSaving] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
+  const [isCopyingClientText, setIsCopyingClientText] = useState(false);
+  const [isCopyingMaterials, setIsCopyingMaterials] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
   const [sendDialogOpen, setSendDialogOpen] = useState(false);
   
@@ -354,6 +359,55 @@ const EstimateEditor = () => {
     }
   }, [estimate, formData, toast]);
 
+  const handleCopyClientMessage = useCallback(async () => {
+    if (!estimate || isCopyingClientText) return;
+    setIsCopyingClientText(true);
+    const currencyLabel = CURRENCIES.find((currency) => currency.code === estimate.currency)?.name || "руб. ПМР";
+    const clientLineItems = (estimate.line_items || []).filter((item) => Number(item.quantity) > 0);
+    const workLines = clientLineItems.map((item) => {
+      const total = Number(item.line_total || (Number(item.quantity) * Number(item.unit_price)) || 0);
+      return `• ${item.description} — ${Number(item.quantity).toLocaleString("ru-RU")} ${item.unit || "шт"}: ${total.toLocaleString("ru-RU")} ${currencyLabel}`;
+    });
+    const title = estimate.title?.trim() || "Электромонтажные работы";
+    const greeting = estimate.client_name.trim() ? `Здравствуйте, ${estimate.client_name.trim()}!` : "Здравствуйте!";
+    const address = estimate.client_address?.trim() ? `\nОбъект: ${estimate.client_address.trim()}` : "";
+    const notes = estimate.notes?.trim() ? `\nУсловия: ${estimate.notes.trim()}` : "";
+    const message = [
+      greeting,
+      `Подготовил смету «${title}»${estimate.estimate_number ? ` № ${estimate.estimate_number}` : ""}.${address}`,
+      "",
+      "Работы:",
+      ...(workLines.length ? workLines : ["• Перечень работ указан в приложенной смете."]),
+      "",
+      `Итого: ${Number(estimate.total || 0).toLocaleString("ru-RU")} ${currencyLabel}.`,
+      "Состав материалов и сроки можем согласовать отдельно.",
+      notes,
+    ].filter(Boolean).join("\n");
+    try {
+      await navigator.clipboard.writeText(message);
+      toast({ title: "Текст для клиента скопирован", description: "Можно вставить его в Viber или Telegram." });
+    } catch {
+      toast({ title: "Не удалось скопировать", description: "Разрешите доступ к буферу обмена в браузере.", variant: "destructive" });
+    } finally {
+      setIsCopyingClientText(false);
+    }
+  }, [estimate, isCopyingClientText, toast]);
+
+  const handleCopySavedMaterials = useCallback(async () => {
+    const materials = aiContext?.inspection_json?.materialsEstimate || [];
+    if (!materials.length || isCopyingMaterials) return;
+    setIsCopyingMaterials(true);
+    const text = ["Черновой список материалов", ...materials.map((item) => `• ${item.name} — ${item.quantity === null ? "уточнить количество" : `≈ ${item.quantity.toLocaleString("ru-RU")} ${item.unit}`}\n  ${item.quantity_basis || "Проверьте объём и спецификацию на объекте."}${item.reason ? `\n  ${item.reason}` : ""}`)].join("\n");
+    try {
+      await navigator.clipboard.writeText(text);
+      toast({ title: "Список материалов скопирован", description: "Проверьте спецификацию и объёмы перед закупкой." });
+    } catch {
+      toast({ title: "Не удалось скопировать", description: "Разрешите доступ к буферу обмена в браузере.", variant: "destructive" });
+    } finally {
+      setIsCopyingMaterials(false);
+    }
+  }, [aiContext, isCopyingMaterials, toast]);
+
   const getSendButtonContent = () => {
     switch (sendStatus) {
       case 'sending':
@@ -398,8 +452,8 @@ const EstimateEditor = () => {
   return (
     <div className="space-y-4 w-full">
       {/* Header */}
-      <div className="flex flex-col lg:flex-row gap-3 justify-between items-start lg:items-center bg-card border rounded-lg p-3 lg:p-4">
-        <div className="flex items-center gap-3 min-w-0 flex-1">
+      <div className="flex flex-col gap-3 bg-card border rounded-lg p-3 lg:p-4">
+        <div className="flex items-start gap-3 min-w-0 w-full">
           <Button
             variant="ghost"
             size="icon"
@@ -414,25 +468,27 @@ const EstimateEditor = () => {
           >
             <ArrowLeft className="h-5 w-5" />
           </Button>
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2 flex-wrap">
-                <h1 className="text-lg font-bold font-mono truncate">
-                  {estimate.estimate_number}
-                </h1>
-                {(estimate as any).version > 1 && (
-                  <Badge variant="outline" className="text-xs">v{(estimate as any).version}</Badge>
-                )}
-                <EstimateStatusWorkflow 
-                  estimate={estimate} 
-                  canChangeStatus={canChangeStatus}
-                />
-              </div>
-              <p className="text-sm text-muted-foreground truncate">
-                {formData.title || "Без названия"} • {formData.client_name || "Без клиента"}
-              </p>
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex items-center gap-2 min-w-0">
+              <h1 className="text-lg font-bold font-mono truncate">
+                {estimate.estimate_number}
+              </h1>
+              {(estimate as any).version > 1 && (
+                <Badge variant="outline" className="text-xs shrink-0">v{(estimate as any).version}</Badge>
+              )}
             </div>
+            <div className="min-w-0">
+              <EstimateStatusWorkflow
+                estimate={estimate}
+                canChangeStatus={canChangeStatus}
+              />
+            </div>
+            <p className="text-sm text-muted-foreground truncate">
+              {formData.title || "Без названия"} • {formData.client_name || "Без клиента"}
+            </p>
+          </div>
         </div>
-        <div className="flex flex-wrap gap-2 w-full lg:w-auto">
+        <div className="flex flex-wrap items-center justify-start lg:justify-end gap-2 w-full min-w-0">
           {!isReadOnly && (
             <Button variant="outline" size="sm" onClick={() => setAiChangeOpen(true)}>
               <Bot className="h-4 w-4" /><span className="hidden sm:inline ml-2">ИИ: добавить работы</span>
@@ -452,6 +508,10 @@ const EstimateEditor = () => {
             {isDownloading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
             <span className="hidden sm:inline ml-2">Скачать</span>
           </Button>
+          {canManageEstimates && canViewPrices && <Button variant="outline" size="sm" onClick={() => void handleCopyClientMessage()} disabled={isCopyingClientText}>
+            {isCopyingClientText ? <Loader2 className="h-4 w-4 animate-spin" /> : <Copy className="h-4 w-4" />}
+            <span className="ml-2 hidden md:inline">Текст для клиента (Viber / TG)</span><span className="ml-2 md:hidden">Клиенту</span>
+          </Button>}
           {canManageEstimates && (
             <Button 
               size="sm" 
@@ -507,7 +567,7 @@ const EstimateEditor = () => {
       )}
 
       {aiContext && (
-        <div className="border rounded-lg bg-muted/30 p-3 lg:p-4">
+        <div className="space-y-3 rounded-lg border bg-muted/30 p-3 lg:p-4">
           <h2 className="font-semibold text-sm">Контекст ИИ-осмотра</h2>
           <p className="mt-1 text-sm text-muted-foreground">{aiContext.inspection_json?.summary || aiContext.description}</p>
           {(aiContext.inspection_json?.objectType || aiContext.inspection_json?.location) && (
@@ -516,6 +576,8 @@ const EstimateEditor = () => {
           {!!aiContext.inspection_json?.questions?.length && (
             <p className="mt-2 text-xs text-amber-700">Нужно уточнить: {aiContext.inspection_json.questions.join("; ")}</p>
           )}
+          {!!aiContext.inspection_json?.technicalWarnings?.length && <div className="space-y-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-amber-950 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-100"><h3 className="text-sm font-semibold">Техническая проверка</h3>{aiContext.inspection_json.technicalWarnings.map((warning, index) => <div key={`${index}-${warning.title}`} className="text-sm"><p className="font-medium">{warning.title}</p><p>{warning.message}</p>{warning.evidence && <p className="mt-1 text-xs opacity-80">Основание: «{warning.evidence}»</p>}</div>)}</div>}
+          {!!aiContext.inspection_json?.materialsEstimate?.length && <div className="rounded-lg border bg-background p-3"><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-sm font-semibold">Черновой список материалов</h3><Button type="button" size="sm" variant="outline" onClick={() => void handleCopySavedMaterials()} disabled={isCopyingMaterials}>{isCopyingMaterials ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Copy className="mr-2 h-4 w-4" />}Скопировать для магазина</Button></div><ul className="mt-2 divide-y">{aiContext.inspection_json.materialsEstimate.map((item, index) => <li key={`${index}-${item.name}`} className="flex flex-wrap justify-between gap-2 py-2 text-sm"><span><span className="font-medium">{item.name}</span>{item.quantity_basis && <span className="mt-0.5 block text-xs text-muted-foreground">{item.quantity_basis}</span>}</span><span className="shrink-0 font-semibold tabular-nums">{item.quantity === null ? "уточнить" : `≈ ${item.quantity.toLocaleString("ru-RU")} ${item.unit}`}</span></li>)}</ul><p className="mt-1 text-xs text-muted-foreground">Ориентировочный список. Сверьте спецификацию с проектом и фактической трассой.</p></div>}
         </div>
       )}
       {id && <AIEstimateChangeDialog estimateId={id} open={aiChangeOpen} onOpenChange={setAiChangeOpen} />}

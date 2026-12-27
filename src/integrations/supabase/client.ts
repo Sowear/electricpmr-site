@@ -48,9 +48,15 @@ class ApiError extends Error {
 const SESSION_STORAGE_KEY = "electricpmr.cloudflare.session";
 const SUPABASE_URL = String(import.meta.env.VITE_SUPABASE_URL || "https://nphnnbodnbanvhhofpbz.supabase.co").trim();
 const SUPABASE_PUBLISHABLE_KEY = String(import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY || "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im5waG5uYm9kbmJhbnZoaG9mcGJ6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjkzODc1MjIsImV4cCI6MjA4NDk2MzUyMn0.N4XaW2ezMpWxGwODAXt9QaeSCQSWIG8FiqE9CDaWDsw").trim();
-const RAW_API_BASE_URL = String(import.meta.env.VITE_API_BASE_URL || "").trim();
+// Astro exposes only PUBLIC_* variables to browser code.  The API origin is
+// intentionally public (it is not a credential), while tokens remain in the
+// Authorization header and never in the build-time environment.
+const RAW_API_BASE_URL = String(import.meta.env.PUBLIC_API_BASE_URL || "").trim();
 const API_BASE_URL = RAW_API_BASE_URL.replace(/\/+$/, "").replace(/\/api$/, "");
-const USE_CLOUDFLARE_API = API_BASE_URL.length > 0;
+// `/api` is the production same-origin proxy. It normalizes to an empty
+// origin so URLs remain `/api/...`, but it must still select the Worker auth
+// implementation instead of falling back to the legacy Supabase session.
+const USE_CLOUDFLARE_API = RAW_API_BASE_URL.length > 0;
 
 const authSubscribers = new Set<(event: AuthChangeEvent, session: AuthSession | null) => void>();
 

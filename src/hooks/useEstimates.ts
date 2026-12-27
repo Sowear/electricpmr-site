@@ -1,8 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { supabase } from "@/integrations/supabase/client";
+import { getWorkerApiUrl, supabase } from "@/integrations/supabase/client";
 import type { Tables, TablesInsert, TablesUpdate } from "@/integrations/supabase/types";
 import { Estimate, LineItem, LineItemPreset, calculateLineTotal } from "@/types/estimator";
 import { useToast } from "@/hooks/use-toast";
+import type { CatalogCsvItem } from "@/lib/catalogCsv";
 
 type CatalogItemRow = Tables<"catalog_items">;
 type CatalogItemInsert = TablesInsert<"catalog_items">;
@@ -341,6 +342,91 @@ export function useDeleteCatalogItem() {
     },
     onError: (error) => {
       toast({ title: "Ошибка", description: error.message, variant: "destructive" });
+    },
+  });
+}
+
+/** Imports reviewed price rows into the shared catalog, skipping existing names. */
+export function useImportCatalogItems() {
+  const queryClient = useQueryClient();
+  const { toast } = useToast();
+
+  return useMutation({
+    mutationFn: async (items: CatalogCsvItem[]) => {
+      if (items.length > 500) throw new Error("За один раз можно импортировать не больше 500 позиций.");
+      const { data: existing, error: existingError } = await supabase.from("catalog_items").select("name");
+      if (existingError) throw existingError;
+      const names = new Set((existing || []).map((item) => String(item.name).trim().toLocaleLowerCase("ru-RU")));
+      const payloads: CatalogItemInsert[] = [];
+      let skipped = 0;
+
+      for (const item of items) {
+        const normalizedName = item.name.trim().toLocaleLowerCase("ru-RU");
+        if (!normalizedName || names.has(normalizedName)) {
+          skipped++;
+          continue;
+        }
+        names.add(normalizedName);
+        payloads.push({
+          name: item.name.trim(),
+          description: item.description || null,
+          category: item.category || "Прочее",
+          unit: item.unit || "шт",
+          base_price: item.base_price ?? 0,
+          market_min: item.market_min ?? null,
+          market_max: item.market_max ?? null,
+          tags: item.tags || [],
+          synonyms: item.synonyms || [],
+          complexity: item.complexity || "low",
+          popularity_score: item.popularity_score || 0,
+          calc_default: item.calc_default || "piece",
+          is_hidden: false,
+        });
+      }
+
+      if (payloads.length) {
+        const { error } = await supabase.from("catalog_items").insert(payloads);
+        if (error) throw error;
+      }
+      return { imported: payloads.length, skipped };
+    },
+    onSuccess: ({ imported, skipped }) => {
+      queryClient.invalidateQueries({ queryKey: ["line-item-presets"] });
+      queryClient.invalidateQueries({ queryKey: ["line-item-presets", "hidden"] });
+      toast({ title: "Импорт прайса завершён", description: `Добавлено: ${imported}; пропущено совпадений: ${skipped}` });
+    },
+    onError: (error) => {
+      toast({ title: "Не удалось импортировать прайс", description: error.message, variant: "destructive" });
+    },
+  });
+}
+
+export function useBulkUpdateCatalogPrices() {
+  const queryClient = useQueryClient();
+  const { toast } = useToast();
+
+  return useMutation({
+    mutationFn: async (updates: Array<{ id: string; base_price: number }>) => {
+      if (!updates.length) return 0;
+      if (updates.length > 1000) throw new Error("За одну операцию можно изменить не больше 1000 цен.");
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session?.access_token) throw new Error("Сессия истекла. Войдите в систему снова.");
+      const response = await fetch(getWorkerApiUrl("/api/catalog/bulk-prices"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.access_token}` },
+        body: JSON.stringify({ updates }),
+      });
+      const result = await response.json().catch(() => null) as { data?: { updated?: number }; error?: string } | null;
+      if (!response.ok) throw new Error(typeof result?.error === "string" ? result.error : `Не удалось обновить цены (HTTP ${response.status}).`);
+      return Number(result?.data?.updated || 0);
+    },
+    onSuccess: (updated) => {
+      queryClient.invalidateQueries({ queryKey: ["line-item-presets"] });
+      queryClient.invalidateQueries({ queryKey: ["line-item-presets", "hidden"] });
+      toast({ title: "Цены обновлены", description: `Изменено позиций: ${updated}` });
+    },
+    onError: (error) => {
+      toast({ title: "Не удалось обновить цены", description: error.message, variant: "destructive" });
     },
   });
 }

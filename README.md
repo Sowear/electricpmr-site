@@ -66,13 +66,13 @@ npm run dev
 ```env
 VITE_SUPABASE_URL=
 VITE_SUPABASE_PUBLISHABLE_KEY=
-VITE_API_BASE_URL=
+PUBLIC_API_BASE_URL=
 ```
 
 Пояснения:
 - `VITE_SUPABASE_URL` — URL проекта Supabase
 - `VITE_SUPABASE_PUBLISHABLE_KEY` — publishable key Supabase
-- `VITE_API_BASE_URL` — базовый URL Cloudflare API, например `http://127.0.0.1:8787`
+- `PUBLIC_API_BASE_URL` — базовый URL Cloudflare API, например `http://127.0.0.1:8787`. Для production используйте `/api`: Vercel безопасно проксирует API и файлы в Cloudflare Worker, а браузер работает в пределах одного origin. Префикс `PUBLIC_` обязателен для Astro, чтобы адрес был доступен браузеру.
 
 Если `VITE_API_BASE_URL` не задан, часть запросов идёт через прямой клиент Supabase.
 
@@ -105,7 +105,7 @@ npx wrangler dev
 4. Для работы фронтенда через worker добавьте в `.env`:
 
 ```env
-VITE_API_BASE_URL=http://127.0.0.1:8787
+PUBLIC_API_BASE_URL=http://127.0.0.1:8787
 ```
 
 ## Optional worker env vars
@@ -140,7 +140,7 @@ ESTIMATE_EMAIL_WEBHOOK_TOKEN=
 ## Typical local workflow
 
 1. Поднять Cloudflare worker на `127.0.0.1:8787`
-2. Прописать `VITE_API_BASE_URL=http://127.0.0.1:8787`
+2. Прописать `PUBLIC_API_BASE_URL=http://127.0.0.1:8787`
 3. Поднять фронтенд через `npm run dev`
 4. Проверить публичный сайт, формы, кабинет и сметы
 

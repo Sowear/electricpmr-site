@@ -7,6 +7,8 @@
     { "source": "/pricing", "destination": "/stoimost", "statusCode": 301 }
   ],
   "rewrites": [
+    { "source": "/api/:path*", "destination": "https://electricpmr.mmxxnon.workers.dev/api/:path*" },
+    { "source": "/files/:path*", "destination": "https://electricpmr.mmxxnon.workers.dev/files/:path*" },
     { "source": "/auth", "destination": "/auth/index.html" },
     { "source": "/auth/:path*", "destination": "/auth/index.html" },
     { "source": "/dashboard", "destination": "/dashboard/index.html" },
@@ -14,7 +16,7 @@
     { "source": "/projects", "destination": "/projects/index.html" },
     { "source": "/projects/:path*", "destination": "/projects/index.html" },
     { "source": "/estimator", "destination": "/estimator/index.html" },
-    { "source": "/estimator/:path*", "destination": "/estimator/index.html" },
+    { "source": "/estimator/:path*", "destination": "/estimator" },
     { "source": "/admin", "destination": "/admin/index.html" },
     { "source": "/admin/:path*", "destination": "/admin/index.html" },
     { "source": "/catalog", "destination": "/catalog/index.html" },
@@ -22,11 +24,18 @@
   ],
   "headers": [
     {
+      "source": "/sw.js",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" },
+        { "key": "Content-Type", "value": "application/javascript; charset=utf-8" }
+      ]
+    },
+    {
       "source": "/(.*)",
       "headers": [
         {
           "key": "Content-Security-Policy",
-          "value": "default-src 'self'; script-src 'self' 'unsafe-inline' https://www.googletagmanager.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' https://*.supabase.co wss://*.supabase.co https://www.google-analytics.com https://analytics.google.com https://stats.g.doubleclick.net https://www.googletagmanager.com; img-src 'self' data: blob: https://*.supabase.co https://www.googletagmanager.com https://www.google-analytics.com; media-src 'self'; worker-src 'self'; manifest-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; upgrade-insecure-requests"
+          "value": "default-src 'self'; script-src 'self' 'unsafe-inline' https://www.googletagmanager.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' https://electricpmr.mmxxnon.workers.dev https://*.supabase.co wss://*.supabase.co https://www.google-analytics.com https://analytics.google.com https://stats.g.doubleclick.net https://www.googletagmanager.com; img-src 'self' data: blob: https://*.supabase.co https://www.googletagmanager.com https://www.google-analytics.com; media-src 'self'; worker-src 'self'; manifest-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; upgrade-insecure-requests"
         },
         { "key": "X-Frame-Options", "value": "DENY" },
         { "key": "X-Content-Type-Options", "value": "nosniff" },

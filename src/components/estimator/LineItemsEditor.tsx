@@ -310,7 +310,7 @@ const LineItemsEditor = memo(({ estimateId, lineItems, readOnly, hidePrices }: L
   const [editDescription, setEditDescription] = useState("");
   const [editQuantity, setEditQuantity] = useState("1");
   const [editUnitPrice, setEditUnitPrice] = useState("0");
-  const [editType, setEditType] = useState("service");
+  const [editType, setEditType] = useState<LineItem["item_type"]>("service");
   const [editUnit, setEditUnit] = useState("шт");
   const [editComment, setEditComment] = useState("");
 
@@ -542,6 +542,7 @@ const LineItemsEditor = memo(({ estimateId, lineItems, readOnly, hidePrices }: L
               <div className="h-full flex flex-col">
                 <PresetSearch
                   presets={presets || []}
+                  maxResults={5}
                   isLoading={presetsLoading}
                   isError={presetsError}
                   errorMessage={presetsErrorObject instanceof Error ? presetsErrorObject.message : undefined}
@@ -717,7 +718,7 @@ const LineItemsEditor = memo(({ estimateId, lineItems, readOnly, hidePrices }: L
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
                   <Label htmlFor="edit-type">Тип</Label>
-                  <Select value={editType} onValueChange={setEditType}>
+                  <Select value={editType} onValueChange={(value) => setEditType(value as LineItem["item_type"])}>
                     <SelectTrigger id="edit-type">
                       <SelectValue />
                     </SelectTrigger>

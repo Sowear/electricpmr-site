@@ -1,0 +1,5 @@
+CREATE TABLE IF NOT EXISTS market_price_cache (
+  catalog_id TEXT PRIMARY KEY,
+  result_json TEXT NOT NULL,
+  checked_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);

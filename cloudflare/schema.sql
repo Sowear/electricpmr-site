@@ -228,6 +228,12 @@ CREATE TABLE IF NOT EXISTS catalog_items (
   FOREIGN KEY (created_by) REFERENCES app_users(id) ON DELETE SET NULL
 );
 
+CREATE TABLE IF NOT EXISTS market_price_cache (
+  catalog_id TEXT PRIMARY KEY,
+  result_json TEXT NOT NULL,
+  checked_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS estimate_ai_context (
   id TEXT PRIMARY KEY,
   estimate_id TEXT NOT NULL UNIQUE,

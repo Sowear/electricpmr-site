@@ -1,11 +1,12 @@
 export type AIDraftLineForCalculation = {
   quantity: number | null;
   unit_price: number;
+  quantity_source?: "explicit" | "unknown" | "user" | "history";
 };
 
 export const canSaveAIDraft = (lines: AIDraftLineForCalculation[]) =>
   lines.length > 0 && lines.every((line) =>
-    typeof line.quantity === "number" && Number.isFinite(line.quantity) && line.quantity > 0,
+    typeof line.quantity === "number" && Number.isFinite(line.quantity) && line.quantity > 0 && line.quantity_source !== "history",
   );
 
 export const calculateAIDraftTotal = (lines: AIDraftLineForCalculation[]) =>

@@ -233,6 +233,8 @@ class QueryBuilder implements PromiseLike<ApiEnvelope<any>> {
   private filters: QueryFilter[] = [];
   private orders: QueryOrder[] = [];
   private limitValue: number | null = null;
+  private rangeStartValue: number | null = null;
+  private rangeEndValue: number | null = null;
   private payload: unknown = null;
   private conflictColumns: string[] = [];
   private wantsSingle = false;
@@ -313,6 +315,12 @@ class QueryBuilder implements PromiseLike<ApiEnvelope<any>> {
     return this;
   }
 
+  range(from: number, to: number) {
+    this.rangeStartValue = Math.max(0, Math.trunc(from));
+    this.rangeEndValue = Math.max(this.rangeStartValue, Math.trunc(to));
+    return this;
+  }
+
   single() {
     this.wantsSingle = true;
     this.allowsEmptySingle = false;
@@ -382,7 +390,11 @@ class QueryBuilder implements PromiseLike<ApiEnvelope<any>> {
       for (const order of this.orders) {
         query = query.order(order.column, { ascending: order.ascending });
       }
-      if (this.limitValue !== null) query = query.limit(this.limitValue);
+      if (this.rangeStartValue !== null && this.rangeEndValue !== null) {
+        query = query.range(this.rangeStartValue, this.rangeEndValue);
+      } else if (this.limitValue !== null) {
+        query = query.limit(this.limitValue);
+      }
       if (this.wantsSingle) {
         query = this.allowsEmptySingle ? query.maybeSingle() : query.single();
       }
@@ -400,7 +412,10 @@ class QueryBuilder implements PromiseLike<ApiEnvelope<any>> {
         columns: this.selectColumns,
         filters: this.filters,
         orderBy: this.orders,
-        limit: this.limitValue,
+        limit: this.rangeStartValue !== null && this.rangeEndValue !== null
+          ? this.rangeEndValue - this.rangeStartValue + 1
+          : this.limitValue,
+        offset: this.rangeStartValue ?? 0,
         count: this.selectOptions.count,
         head: this.selectOptions.head,
       },

@@ -288,6 +288,19 @@ const assertIdentifier = (value: string) => {
   return value;
 };
 
+const SQLITE_CASE_PAIRS = [
+  ["А", "а"], ["Б", "б"], ["В", "в"], ["Г", "г"], ["Д", "д"], ["Е", "е"], ["Ё", "ё"],
+  ["Ж", "ж"], ["З", "з"], ["И", "и"], ["Й", "й"], ["К", "к"], ["Л", "л"], ["М", "м"],
+  ["Н", "н"], ["О", "о"], ["П", "п"], ["Р", "р"], ["С", "с"], ["Т", "т"], ["У", "у"],
+  ["Ф", "ф"], ["Х", "х"], ["Ц", "ц"], ["Ч", "ч"], ["Ш", "ш"], ["Щ", "щ"], ["Ъ", "ъ"],
+  ["Ы", "ы"], ["Ь", "ь"], ["Э", "э"], ["Ю", "ю"], ["Я", "я"],
+] as const;
+
+const sqliteCaseFold = (expression: string) => SQLITE_CASE_PAIRS.reduce(
+  (sql, [upper, lower]) => `REPLACE(${sql}, '${upper}', '${lower}')`,
+  `LOWER(${expression})`,
+);
+
 const parseColumnList = (value: unknown) => {
   if (!value || value === "*") return "*";
   if (typeof value !== "string") throw new Error("Columns must be a string");
@@ -335,6 +348,11 @@ const buildWhere = (table: string, filters: QueryFilter[] = []) => {
         if (operator === "eq") {
           params.push(rawValue);
           return `${column} = ?`;
+        }
+
+        if (operator === "ilike") {
+          params.push(rawValue);
+          return `${sqliteCaseFold(column)} LIKE ${sqliteCaseFold("?")}`;
         }
 
         if (operator === "is" && rawValue === "null") {
@@ -1767,7 +1785,7 @@ const fetchRows = async (
   env: Env,
   table: string,
   filters: QueryFilter[] = [],
-  options: { columns?: string; orderBy?: QueryOrder[]; limit?: number | null } = {},
+  options: { columns?: string; orderBy?: QueryOrder[]; limit?: number | null; offset?: number | null } = {},
 ) => {
   const columnsSql = parseColumnList(options.columns || "*");
   const where = buildWhere(table, filters);
@@ -1775,9 +1793,14 @@ const fetchRows = async (
   const limit =
     typeof options.limit === "number" && Number.isFinite(options.limit)
       ? ` LIMIT ${Math.max(0, Math.trunc(options.limit))}`
-      : "";
+      : typeof options.offset === "number" && options.offset > 0
+        ? " LIMIT -1"
+        : "";
+  const offset = typeof options.offset === "number" && Number.isFinite(options.offset) && options.offset > 0
+    ? ` OFFSET ${Math.trunc(options.offset)}`
+    : "";
 
-  const sql = `SELECT ${columnsSql} FROM ${table}${where.sql}${order}${limit}`;
+  const sql = `SELECT ${columnsSql} FROM ${table}${where.sql}${order}${limit}${offset}`;
   const result = await env.DB.prepare(sql).bind(...where.params).all<Record<string, unknown>>();
   return normalizeRows(table, result.results || []);
 };
@@ -2543,6 +2566,7 @@ const handleDbSelect = async (request: Request, env: Env, session: SessionContex
         columns: typeof body.columns === "string" ? body.columns : "*",
         orderBy: Array.isArray(body.orderBy) ? body.orderBy : [],
         limit: typeof body.limit === "number" ? body.limit : null,
+        offset: typeof body.offset === "number" ? body.offset : null,
       });
 
   let count: number | null = null;

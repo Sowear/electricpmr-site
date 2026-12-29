@@ -1,9 +1,16 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { getWorkerApiUrl, supabase } from "@/integrations/supabase/client";
 import type { Tables, TablesInsert, TablesUpdate } from "@/integrations/supabase/types";
-import { Estimate, LineItem, LineItemPreset, calculateLineTotal } from "@/types/estimator";
+import { EDITABLE_STATUSES, Estimate, EstimateStatus, LineItem, LineItemPreset, calculateLineTotal } from "@/types/estimator";
 import { useToast } from "@/hooks/use-toast";
 import type { CatalogCsvItem } from "@/lib/catalogCsv";
+import {
+  applyOfflineEstimateDraft,
+  clearOfflineEstimateDraft,
+  hasOfflineLineChanges,
+  readOfflineEstimateDraft,
+  writeOfflineEstimateDraft,
+} from "@/lib/estimateOfflineDraft";
 
 type CatalogItemRow = Tables<"catalog_items">;
 type CatalogItemInsert = TablesInsert<"catalog_items">;
@@ -15,6 +22,15 @@ type EstimateLineItemRow = Tables<"estimate_line_items">;
 type EstimateLineItemInsert = TablesInsert<"estimate_line_items">;
 type EstimateLineItemUpdate = TablesUpdate<"estimate_line_items">;
 type QueryContext = { previous: EstimateCache | undefined; estimateId: string };
+
+const isNetworkUnavailable = (error: unknown) => {
+  const details = error && typeof error === "object" ? error as { message?: unknown; status?: unknown } : null;
+  const message = error instanceof Error ? error.message : details?.message;
+  const status = Number(details?.status);
+  return (typeof navigator !== "undefined" && !navigator.onLine)
+    || (typeof message === "string" && /fetch|network|connection|offline|timeout|load failed/i.test(message))
+    || [0, 502, 503, 504].includes(status);
+};
 
 type CatalogItemInput = {
   name: string;
@@ -121,18 +137,45 @@ const mapLineItemRow = (row: EstimateLineItemRow): LineItem => {
   };
 };
 
-export function useEstimates() {
+export type EstimateListFilter = "all" | "draft" | "sent" | "approved" | "in_progress" | "completed";
+
+const ESTIMATE_LIST_STATUS_GROUPS: Record<Exclude<EstimateListFilter, "all">, EstimateStatus[]> = {
+  draft: ["draft"],
+  sent: ["sent", "viewed"],
+  approved: ["approved", "pending_prepayment", "prepayment_received"],
+  in_progress: ["in_progress"],
+  completed: ["completed", "closed", "rejected", "converted"],
+};
+
+export function useEstimates(options: {
+  search?: string;
+  status?: EstimateListFilter;
+  page?: number;
+  pageSize?: number;
+} = {}) {
+  const { search = "", status = "all", page = 0, pageSize = 25 } = options;
   return useQuery({
-    queryKey: ["estimates"],
+    queryKey: ["estimates", { search, status, page, pageSize }],
     queryFn: async () => {
-      const { data, error } = await supabase
+      let query = supabase
         .from("estimates")
-        .select("*")
+        .select("id,estimate_number,title,client_name,client_email,client_phone,status,total,currency,created_at,project_id", { count: "exact" })
         .order("created_at", { ascending: false });
 
+      const normalizedSearch = search.trim().replace(/[,%()]/g, " ").replace(/\s+/g, " ");
+      if (normalizedSearch) {
+        const term = `%${normalizedSearch}%`;
+        query = query.or(`estimate_number.ilike.${term},client_name.ilike.${term},client_email.ilike.${term},client_phone.ilike.${term},title.ilike.${term}`);
+      }
+      if (status !== "all") query = query.in("status", ESTIMATE_LIST_STATUS_GROUPS[status]);
+
+      const start = page * pageSize;
+      const { data, error, count } = await query.range(start, start + pageSize - 1);
+
       if (error) throw error;
-      return (data || []).map(mapEstimateRow);
+      return { items: (data || []).map((row) => mapEstimateRow(row as EstimateRow)), total: count || 0 };
     },
+    placeholderData: (previousData) => previousData,
   });
 }
 
@@ -167,31 +210,110 @@ export function useEstimate(id: string | undefined) {
     queryKey: ["estimate", id],
     queryFn: async () => {
       if (!id) return null;
+      const offlineDraft = readOfflineEstimateDraft(id);
+      try {
+        const { data: estimate, error } = await supabase
+          .from("estimates")
+          .select("*")
+          .eq("id", id)
+          .maybeSingle();
 
-      const { data: estimate, error } = await supabase
-        .from("estimates")
-        .select("*")
-        .eq("id", id)
-        .maybeSingle();
+        if (error) throw error;
+        if (!estimate) return offlineDraft ? applyOfflineEstimateDraft(offlineDraft.baseEstimate, offlineDraft) : null;
 
-      if (error) throw error;
-      if (!estimate) return null;
+        const { data: lineItems, error: lineError } = await supabase
+          .from("estimate_line_items")
+          .select("*")
+          .eq("estimate_id", id)
+          .order("position", { ascending: true });
 
-      const { data: lineItems, error: lineError } = await supabase
-        .from("estimate_line_items")
-        .select("*")
-        .eq("estimate_id", id)
-        .order("position", { ascending: true });
+        if (lineError) throw lineError;
 
-      if (lineError) throw lineError;
-
-      return {
-        ...mapEstimateRow(estimate),
-        line_items: (lineItems || []).map(mapLineItemRow),
-      };
+        const result = {
+          ...mapEstimateRow(estimate),
+          line_items: (lineItems || []).map(mapLineItemRow),
+        };
+        const remoteUpdatedAt = Date.parse(estimate.updated_at || "");
+        return offlineDraft && (!Number.isFinite(remoteUpdatedAt) || offlineDraft.savedAt > remoteUpdatedAt)
+          ? applyOfflineEstimateDraft(result, offlineDraft)
+          : result;
+      } catch (error) {
+        if (offlineDraft) return applyOfflineEstimateDraft(offlineDraft.baseEstimate, offlineDraft);
+        throw error;
+      }
     },
     enabled: !!id,
   });
+}
+
+const getLineItemSyncPayload = (item: LineItem): EstimateLineItemUpdate => ({
+  position: item.position,
+  item_type: item.item_type,
+  item_code: item.item_code || null,
+  description: item.description,
+  comment: item.comment || null,
+  unit: item.unit,
+  quantity: item.quantity,
+  unit_price: item.unit_price,
+  labor_hours: item.labor_hours,
+  labor_rate: item.labor_rate,
+  cost_price: item.cost_price,
+  markup_pct: item.markup_pct,
+  discount_pct: item.discount_pct,
+  tax_pct: item.tax_pct,
+});
+
+export async function syncOfflineEstimateDraft(estimateId: string) {
+  if (typeof navigator !== "undefined" && !navigator.onLine) return false;
+  const draft = readOfflineEstimateDraft(estimateId);
+  if (!draft) return true;
+
+  const { data: remoteEstimate, error: estimateError } = await supabase
+    .from("estimates")
+    .select("*")
+    .eq("id", estimateId)
+    .maybeSingle();
+  if (estimateError) throw estimateError;
+  if (!remoteEstimate) throw new Error("Смета не найдена на сервере");
+
+  const formData = { ...(draft.formData || {}) } as Record<string, unknown>;
+  if (!EDITABLE_STATUSES.includes(remoteEstimate.status as EstimateStatus)) {
+    const paymentMethod = formData.payment_method;
+    const paymentRecipient = formData.payment_recipient;
+    Object.keys(formData).forEach((key) => delete formData[key]);
+    if (paymentMethod !== undefined) formData.payment_method = paymentMethod;
+    if (paymentRecipient !== undefined) formData.payment_recipient = paymentRecipient;
+  }
+  if (Object.keys(formData).length) {
+    const { error } = await supabase.from("estimates").update(formData as EstimateUpdate).eq("id", estimateId);
+    if (error) throw error;
+  }
+
+  if (hasOfflineLineChanges(draft)) {
+    if (!EDITABLE_STATUSES.includes(remoteEstimate.status as EstimateStatus)) {
+      throw new Error("Смета заблокирована. Локальные изменения строк сохранены на устройстве для проверки.");
+    }
+    const originalIds = new Set(draft.baseLineIds);
+    const localIds = new Set(draft.lineItems.map((item) => item.id));
+    const removedIds = [...originalIds].filter((lineId) => !localIds.has(lineId));
+    for (const lineId of removedIds) {
+      const { error } = await supabase.from("estimate_line_items").delete().eq("id", lineId).eq("estimate_id", estimateId);
+      if (error) throw error;
+    }
+    for (const item of draft.lineItems) {
+      const payload = getLineItemSyncPayload(item);
+      if (originalIds.has(item.id)) {
+        const { error } = await supabase.from("estimate_line_items").update(payload).eq("id", item.id).eq("estimate_id", estimateId);
+        if (error) throw error;
+      } else {
+        const insertPayload = { ...payload, id: item.id, estimate_id: estimateId } as EstimateLineItemInsert;
+        const { error } = await supabase.from("estimate_line_items").upsert(insertPayload, { onConflict: "id" });
+        if (error) throw error;
+      }
+    }
+  }
+  clearOfflineEstimateDraft(estimateId);
+  return true;
 }
 
 export function useLineItemPresets() {
@@ -533,6 +655,9 @@ export function useUpdateEstimate() {
     },
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ["estimates"] });
+      queryClient.setQueryData<EstimateCache>(["estimate", data.id], (old) => old
+        ? { ...old, ...data, line_items: old.line_items }
+        : data);
       queryClient.invalidateQueries({ queryKey: ["estimate", data.id] });
     },
     onError: (error) => {
@@ -617,10 +742,54 @@ export function useAddLineItem() {
       if (error) throw error;
       return mapLineItemRow(data as EstimateLineItemRow);
     },
+    onMutate: async ({ estimateId, item }) => {
+      await queryClient.cancelQueries({ queryKey: ["estimate", estimateId] });
+      const previous = queryClient.getQueryData<EstimateCache>(["estimate", estimateId]);
+      const localId = typeof crypto !== "undefined" && "randomUUID" in crypto
+        ? crypto.randomUUID()
+        : "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (character) => {
+          const random = Math.random() * 16 | 0;
+          return (character === "x" ? random : (random & 0x3 | 0x8)).toString(16);
+        });
+      const description = (item.description || "Новая позиция").trim();
+      const quantity = item.quantity ?? 1;
+      const optimisticItem: LineItem = {
+        id: localId,
+        position: previous?.line_items?.length || 0,
+        catalog_item_id: item.catalog_item_id || null,
+        item_type: item.item_type || "service",
+        item_code: item.item_code,
+        description,
+        comment: item.comment,
+        unit: item.unit || "шт",
+        quantity,
+        unit_price: item.unit_price ?? 0,
+        labor_hours: item.labor_hours ?? 0,
+        labor_rate: item.labor_rate ?? 0,
+        cost_price: item.cost_price ?? 0,
+        markup_pct: item.markup_pct ?? 0,
+        discount_pct: item.discount_pct ?? 0,
+        tax_pct: item.tax_pct ?? 0,
+        line_total: 0,
+      };
+      optimisticItem.line_total = calculateLineTotal(optimisticItem);
+      queryClient.setQueryData<EstimateCache>(["estimate", estimateId], (old) => {
+        if (!old) return old;
+        const lineItems = [...(old.line_items || []), optimisticItem];
+        return { ...old, line_items: lineItems, ...calculateEstimateTotals(old, lineItems) };
+      });
+      return { previous, estimateId, localId };
+    },
     onSuccess: (_, { estimateId }) => {
       queryClient.invalidateQueries({ queryKey: ["estimate", estimateId] });
     },
-    onError: (error) => {
+    onError: (error, _variables, context) => {
+      if (isNetworkUnavailable(error) && context) {
+        const current = queryClient.getQueryData<EstimateCache>(["estimate", context.estimateId]);
+        if (current) writeOfflineEstimateDraft({ estimate: context.previous || current, lineItems: current.line_items || [] });
+        return;
+      }
+      if (context?.previous) queryClient.setQueryData(["estimate", context.estimateId], context.previous);
       toast({ title: "Ошибка", description: error.message, variant: "destructive" });
     },
   });
@@ -657,11 +826,16 @@ export function useUpdateLineItem() {
 
       return { previous, estimateId };
     },
-    onError: (_err, _vars, ctx: QueryContext | undefined) => {
+    onError: (error, _vars, ctx: QueryContext | undefined) => {
+      if (ctx && isNetworkUnavailable(error)) {
+        const current = queryClient.getQueryData<EstimateCache>(["estimate", ctx.estimateId]);
+        if (current) writeOfflineEstimateDraft({ estimate: ctx.previous || current, lineItems: current.line_items || [] });
+        return;
+      }
       if (ctx?.previous) queryClient.setQueryData(["estimate", ctx.estimateId], ctx.previous);
     },
-    onSettled: (_data, _err, _vars, ctx: QueryContext | undefined) => {
-      if (ctx?.estimateId) queryClient.invalidateQueries({ queryKey: ["estimate", ctx.estimateId] });
+    onSettled: (_data, error, _vars, ctx: QueryContext | undefined) => {
+      if (ctx?.estimateId && !isNetworkUnavailable(error)) queryClient.invalidateQueries({ queryKey: ["estimate", ctx.estimateId] });
     },
   });
 }
@@ -692,11 +866,16 @@ export function useDeleteLineItem() {
 
       return { previous, estimateId };
     },
-    onError: (_err, _vars, ctx: QueryContext | undefined) => {
+    onError: (error, _vars, ctx: QueryContext | undefined) => {
+      if (ctx && isNetworkUnavailable(error)) {
+        const current = queryClient.getQueryData<EstimateCache>(["estimate", ctx.estimateId]);
+        if (current) writeOfflineEstimateDraft({ estimate: ctx.previous || current, lineItems: current.line_items || [] });
+        return;
+      }
       if (ctx?.previous) queryClient.setQueryData(["estimate", ctx.estimateId], ctx.previous);
     },
-    onSettled: (_data, _err, _vars, ctx: QueryContext | undefined) => {
-      if (ctx?.estimateId) queryClient.invalidateQueries({ queryKey: ["estimate", ctx.estimateId] });
+    onSettled: (_data, error, _vars, ctx: QueryContext | undefined) => {
+      if (ctx?.estimateId && !isNetworkUnavailable(error)) queryClient.invalidateQueries({ queryKey: ["estimate", ctx.estimateId] });
     },
   });
 }

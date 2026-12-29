@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { AlertTriangle, Bot, Check, CheckCheck, ClipboardCopy, Info, Loader2, PackageCheck, Plus, Save, Search, Trash2, Undo2 } from "lucide-react";
+import { AlertTriangle, Bot, Check, CheckCheck, ClipboardCopy, Info, Loader2, PackageCheck, Plus, Save, Search, Trash2, Undo2, Camera, Mic, MicOff, X, ChevronLeft, ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -9,7 +9,45 @@ import { getWorkerApiUrl, supabase } from "@/integrations/supabase/client";
 import { calculateAIDraftTotal, canSaveAIDraft } from "@/lib/aiEstimatorRules";
 import AIEstimateFeedback from "@/components/estimator/AIEstimateFeedback";
 import { useLineItemPresets } from "@/hooks/useEstimates";
+import { useIsMobile, useKeyboardInset } from "@/hooks/use-mobile";
 import type { LineItemPreset } from "@/types/estimator";
+
+type InspectionPhoto = { id: string; name: string; dataUrl: string };
+type SpeechResultEvent = { resultIndex: number; results: ArrayLike<ArrayLike<{ transcript: string }>> };
+type SpeechRecognitionLike = {
+  lang: string;
+  interimResults: boolean;
+  onresult: ((event: SpeechResultEvent) => void) | null;
+  onerror: (() => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+};
+type SpeechRecognitionConstructor = new () => SpeechRecognitionLike;
+
+const compressInspectionPhoto = async (file: File): Promise<InspectionPhoto> => {
+  const bitmap = await createImageBitmap(file);
+  const canvas = document.createElement("canvas");
+  try {
+    const scale = Math.min(1, 1280 / Math.max(bitmap.width, bitmap.height));
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("Не удалось обработать фото на устройстве.");
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  } finally {
+    bitmap.close();
+  }
+  const blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob((value) => value ? resolve(value) : reject(new Error("Не удалось сжать фото.")), "image/jpeg", 0.72));
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("Не удалось прочитать фото."));
+    reader.readAsDataURL(blob);
+  });
+  const id = typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  return { id, name: file.name, dataUrl };
+};
 
 type DraftLine = {
   catalog_item_id: string;
@@ -82,6 +120,8 @@ type Draft = {
 };
 const AIEstimator = () => {
   const navigate = useNavigate();
+  const isMobile = useIsMobile(1280);
+  const keyboardInset = useKeyboardInset(isMobile);
   const [description, setDescription] = useState("");
   const [clientName, setClientName] = useState("");
   const [answers, setAnswers] = useState("");
@@ -92,6 +132,13 @@ const AIEstimator = () => {
   const [isSaving, setIsSaving] = useState(false);
   const [catalogSearch, setCatalogSearch] = useState("");
   const [copyError, setCopyError] = useState("");
+  const [photos, setPhotos] = useState<InspectionPhoto[]>([]);
+  const [photoError, setPhotoError] = useState("");
+  const [mobileStep, setMobileStep] = useState<"description" | "inspection" | "estimate">("description");
+  const [isListening, setIsListening] = useState(false);
+  const [voiceMessage, setVoiceMessage] = useState("");
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
   const saveRequestKey = useRef<string | null>(null);
   const { data: catalogPresets = [] } = useLineItemPresets();
 
@@ -109,17 +156,85 @@ const AIEstimator = () => {
       const response = await fetch(getWorkerApiUrl("/api/ai-estimator/draft"), {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.access_token}` },
-        body: JSON.stringify({ description, answers: includeAnswers ? answers : "" }),
+        body: JSON.stringify({
+          description,
+          answers: includeAnswers ? answers : "",
+          photos: photos.map((photo) => {
+            const [header, data] = photo.dataUrl.split(",");
+            return { mimeType: header.match(/data:([^;]+)/)?.[1] || "image/jpeg", data };
+          }),
+        }),
       });
       const result = await response.json().catch(() => null);
       if (!response.ok) throw new Error(typeof result?.error === "string" ? result.error : `Не удалось подготовить черновик (HTTP ${response.status})`);
       if (!result || typeof result !== "object" || !Array.isArray(result.lines)) throw new Error("ИИ вернул неполный черновик. Повторите анализ.");
       setDraft({ ...(result as Draft), inputDescription: description.trim(), completedLines: [] });
       setAnswers("");
+      setMobileStep("inspection");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Не удалось подготовить черновик");
     } finally {
       setIsAnalyzing(false);
+    }
+  };
+
+  const addInspectionPhotos = async (files: FileList | null) => {
+    if (!files?.length) return;
+    setPhotoError("");
+    const roomLeft = Math.max(0, 3 - photos.length);
+    const selected = Array.from(files).slice(0, roomLeft);
+    if (selected.length < files.length) setPhotoError("Можно приложить не больше трёх фото к одному осмотру.");
+    const added: InspectionPhoto[] = [];
+    for (const file of selected) {
+      try {
+        const photo = await compressInspectionPhoto(file);
+        const encodedBytes = Math.floor((photo.dataUrl.split(",")[1]?.length || 0) * 0.75);
+        if (encodedBytes > 900_000) {
+          setPhotoError("Фото получилось слишком большим. Попробуйте снять его при меньшем разрешении.");
+          continue;
+        }
+        added.push(photo);
+      } catch (cause) {
+        setPhotoError(cause instanceof Error ? cause.message : "Не удалось обработать фото.");
+      }
+    }
+    setPhotos((current) => [...current, ...added].slice(0, 3));
+    if (photoInputRef.current) photoInputRef.current.value = "";
+  };
+
+  const toggleVoiceInput = () => {
+    if (isListening) {
+      recognitionRef.current?.stop();
+      setIsListening(false);
+      return;
+    }
+    const speechWindow = window as Window & {
+      SpeechRecognition?: SpeechRecognitionConstructor;
+      webkitSpeechRecognition?: SpeechRecognitionConstructor;
+    };
+    const Recognition = speechWindow.SpeechRecognition || speechWindow.webkitSpeechRecognition;
+    if (!Recognition) {
+      setVoiceMessage("Голосовой ввод недоступен в этом браузере. Используйте клавиатуру или системную диктовку.");
+      return;
+    }
+    setVoiceMessage("");
+    const recognition = new Recognition();
+    recognition.lang = "ru-RU";
+    recognition.interimResults = false;
+    recognition.onresult = (event) => {
+      const words = Array.from({ length: event.results.length - event.resultIndex }, (_, index) => event.results[event.resultIndex + index]?.[0]?.transcript || "").filter(Boolean).join(" ");
+      if (words) setDescription((current) => current ? `${current.trim()} ${words}` : words);
+      saveRequestKey.current = null;
+    };
+    recognition.onerror = () => setVoiceMessage("Не удалось распознать речь. Проверьте разрешение на микрофон и повторите.");
+    recognition.onend = () => setIsListening(false);
+    recognitionRef.current = recognition;
+    setIsListening(true);
+    try {
+      recognition.start();
+    } catch {
+      setIsListening(false);
+      setVoiceMessage("Не удалось запустить микрофон. Попробуйте ещё раз.");
     }
   };
 
@@ -308,13 +423,22 @@ const AIEstimator = () => {
     : [];
 
   return (
-    <div className="container-main max-w-6xl space-y-6 py-6 lg:py-8">
+    <div className="container-main max-w-6xl space-y-6 pb-28 pt-5 lg:py-8">
       <div>
         <h1 className="text-2xl font-bold">ИИ-помощник электрика</h1>
         <p className="mt-1 text-muted-foreground">Опишите объект. Помощник сверит его с каталогом и прошлыми сметами, отметит риски и поможет собрать черновик.</p>
       </div>
+      <nav className="sticky top-0 z-30 grid grid-cols-3 gap-1 rounded-lg border bg-background/95 p-1 shadow-sm backdrop-blur xl:hidden" aria-label="Шаги осмотра">
+        {[
+          { key: "description" as const, label: "Описание" },
+          { key: "inspection" as const, label: "Осмотр" },
+          { key: "estimate" as const, label: "Смета" },
+        ].map((step) => (
+          <button key={step.key} type="button" className={`min-h-11 rounded-md px-2 text-xs font-medium sm:text-sm ${mobileStep === step.key ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-muted"}`} aria-current={mobileStep === step.key ? "step" : undefined} disabled={!draft && step.key !== "description"} onClick={() => setMobileStep(step.key)}>{step.label}</button>
+        ))}
+      </nav>
       <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,1.1fr)_minmax(340px,0.9fr)]">
-        <Card className="border-stone-200/80 shadow-sm dark:border-border">
+        <Card className={`border-stone-200/80 shadow-sm dark:border-border ${isMobile && mobileStep !== "description" ? "hidden" : ""}`}>
           <CardHeader><CardTitle className="flex items-center gap-2"><Bot className="h-5 w-5" /> Описание объекта</CardTitle></CardHeader>
           <CardContent className="space-y-4">
             <div className="space-y-2">
@@ -325,19 +449,41 @@ const AIEstimator = () => {
                   ["Перенос щита", "Перенос электрического щита. Укажите место, длину трассы, существующие линии и что уже выполнено: "],
                   ["Штробление", "Нужна прокладка кабеля со штроблением. Укажите трассу, материал стен и фактическую длину: "],
                   ["Чистовой монтаж", "Чистовой монтаж розеток и выключателей. Укажите количество, тип механизмов и что уже установлено: "],
-                ].map(([label, template]) => <Button key={label} type="button" size="sm" variant="outline" className="h-8 rounded-full px-3 text-xs" onClick={() => { setDescription((current) => current ? `${current.trim()}\n${template}` : template); saveRequestKey.current = null; }}><Plus className="mr-1 h-3 w-3" />{label}</Button>)}
+                ].map(([label, template]) => <Button key={label} type="button" size="sm" variant="outline" className="min-h-10 rounded-full px-3 text-xs" onClick={() => { setDescription((current) => current ? `${current.trim()}\n${template}` : template); saveRequestKey.current = null; }}><Plus className="mr-1 h-3 w-3" />{label}</Button>)}
               </div>
             </div>
             <div className="space-y-1.5">
               <label htmlFor="ai-object-description" className="text-sm font-medium">Что обнаружили и какие работы нужны</label>
-              <Textarea id="ai-object-description" value={description} onChange={(event) => { setDescription(event.target.value); saveRequestKey.current = null; }} rows={7} maxLength={8000} placeholder="Например: квартира в Слободзее, кухня и коридор. Протянуть кабель, установить розетки и выключатели. Подрозетники уже установлены; материалы предоставляет заказчик…" />
+              <Textarea id="ai-object-description" value={description} onChange={(event) => { setDescription(event.target.value); saveRequestKey.current = null; }} rows={isMobile ? 5 : 7} maxLength={8000} placeholder="Например: квартира в Слободзее, кухня и коридор. Протянуть кабель, установить розетки и выключатели. Подрозетники уже установлены; материалы предоставляет заказчик…" />
               <p className="text-xs text-muted-foreground">Разделяйте уже сделанное и предстоящие работы. Добавьте размеры, количество линий, материал стен и условия по материалам, если они известны.</p>
+            </div>
+            <div className="space-y-2 rounded-lg border bg-muted/20 p-3">
+              <div className="flex flex-wrap gap-2">
+                <Button type="button" variant="outline" className="min-h-11" onClick={toggleVoiceInput}>
+                  {isListening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+                  {isListening ? "Остановить диктовку" : "Надиктовать описание"}
+                </Button>
+                <input ref={photoInputRef} type="file" accept="image/*" capture="environment" multiple className="sr-only" onChange={(event) => void addInspectionPhotos(event.target.files)} aria-label="Добавить фото объекта" />
+                <Button type="button" variant="outline" className="min-h-11" onClick={() => photoInputRef.current?.click()} disabled={photos.length >= 3}>
+                  <Camera className="h-4 w-4" /> Фото объекта {photos.length ? `(${photos.length}/3)` : ""}
+                </Button>
+              </div>
+              {voiceMessage && <p role="status" className="text-xs text-muted-foreground">{voiceMessage}</p>}
+              {photoError && <p role="alert" className="text-xs text-destructive">{photoError}</p>}
+              {!!photos.length && <div className="grid grid-cols-3 gap-2">
+                {photos.map((photo) => <figure key={photo.id} className="relative overflow-hidden rounded-lg border bg-background">
+                  <img src={photo.dataUrl} alt={`Фото осмотра: ${photo.name}`} className="aspect-square w-full object-cover" />
+                  <button type="button" className="absolute right-1 top-1 flex h-9 w-9 items-center justify-center rounded-full bg-background/90 shadow" onClick={() => setPhotos((current) => current.filter((item) => item.id !== photo.id))} aria-label={`Удалить фото ${photo.name}`}><X className="h-4 w-4" /></button>
+                  <figcaption className="truncate px-2 py-1 text-[10px] text-muted-foreground">{photo.name}</figcaption>
+                </figure>)}
+              </div>}
+              <p className="text-xs text-muted-foreground">Голос преобразуется в текст. Фото отправляются в ИИ для анализа, сжимаются на устройстве и не сохраняются в смете.</p>
             </div>
             <div className="space-y-1.5">
               <label htmlFor="ai-client-name" className="text-sm font-medium">Имя клиента или адрес объекта <span className="font-normal text-muted-foreground">(необязательно)</span></label>
               <Input id="ai-client-name" value={clientName} onChange={(event) => { setClientName(event.target.value); saveRequestKey.current = null; }} placeholder="Например, Андрей Анатольевич" />
             </div>
-            <Button className="bg-amber-500 font-medium text-stone-950 hover:bg-amber-600" onClick={() => analyze()} disabled={!description.trim() || isAnalyzing}>
+            <Button className="min-h-11 bg-amber-500 font-medium text-stone-950 hover:bg-amber-600" onClick={() => void analyze()} disabled={!description.trim() || isAnalyzing}>
               {isAnalyzing ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Bot className="mr-2 h-4 w-4" />}
               {isAnalyzing ? "Анализирую…" : "Подготовить черновик"}
             </Button>
@@ -345,7 +491,7 @@ const AIEstimator = () => {
             <p className="rounded-lg border border-stone-200 bg-stone-50/70 p-3 text-xs text-muted-foreground dark:border-border dark:bg-muted/30">ИИ использует действующий каталог и обезличенную историю смет. Рекомендации, расчёт материалов и объёмы остаются черновыми — сверьте их с объектом перед сохранением и закупкой.</p>
           </CardContent>
         </Card>
-        <Card className="border-stone-200/80 shadow-sm dark:border-border">
+        <Card className={`border-stone-200/80 shadow-sm dark:border-border ${isMobile && mobileStep !== "inspection" ? "hidden" : ""}`}>
           <CardHeader className="pb-3"><div className="flex items-start justify-between gap-3"><CardTitle>Осмотр и недостающие данные</CardTitle>{draft?.historyContext && <button type="button" className="rounded-full p-1 text-muted-foreground outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring" title={`Сверено с ${draft.historyContext.estimatesAnalyzed} сметами и ${draft.historyContext.workLinesAnalyzed} строками. Учтено отзывов специалистов: ${draft.historyContext.feedbackCount}. Попыток ИИ: ${draft.modelAttempts || 1}.`} aria-label="Подробности анализа"><Info className="h-4 w-4" /></button>}</div></CardHeader>
           <CardContent className="space-y-4">
             {!draft && <p className="text-sm text-muted-foreground">Результат анализа появится здесь.</p>}
@@ -381,11 +527,17 @@ const AIEstimator = () => {
                 </Button>
               </div>}
             </>}
+            {draft && <Button type="button" variant="outline" className="min-h-11 w-full" onClick={() => setMobileStep("estimate")}>
+              Проверить позиции сметы <ChevronRight className="ml-1 h-4 w-4" />
+            </Button>}
           </CardContent>
         </Card>
       </div>
-      {draft && <Card>
-        <CardHeader><CardTitle>Предварительная смета</CardTitle></CardHeader>
+      {draft && <Card className={isMobile && mobileStep !== "estimate" ? "hidden" : ""}>
+        <CardHeader className="flex flex-row items-center justify-between gap-3">
+          <CardTitle>Предварительная смета</CardTitle>
+          {isMobile && <Button type="button" variant="outline" className="min-h-11 shrink-0" onClick={() => setMobileStep("inspection")}><ChevronLeft className="mr-1 h-4 w-4" /> Осмотр</Button>}
+        </CardHeader>
         <CardContent className="space-y-3">
           {draftNeedsRefresh && <p role="alert" className="rounded-md border border-amber-500/40 bg-amber-500/5 p-3 text-sm text-amber-900">Описание объекта изменилось после анализа. Повторите анализ, чтобы не сохранить устаревшие предложения.</p>}
           {draft.lines.length === 0 && <p className="text-sm text-muted-foreground">{draft.completedLines.length || (draft.candidateCatalogItemIds?.length || 0) > 0
@@ -418,7 +570,7 @@ const AIEstimator = () => {
 
           {!!draft.similar_estimates?.length && <section className="space-y-3 rounded-xl border p-3.5"><div><h3 className="font-semibold">Похожие согласованные сметы</h3><p className="mt-0.5 text-xs text-muted-foreground">Исторические количества требуют проверки и не подтверждают объём нового объекта.</p></div>{draft.similar_estimates.map((similar) => <div key={similar.id} className="flex flex-col gap-3 rounded-lg border bg-muted/10 p-3 sm:flex-row sm:items-center sm:justify-between"><div className="min-w-0"><p className="font-medium">{similar.title}</p><p className="mt-0.5 text-xs text-muted-foreground">{similar.created_at ? new Date(similar.created_at).toLocaleDateString("ru-RU", { month: "long", year: "numeric" }) : "Дата не указана"} · сходство {similar.similarity}% · сумма {similar.total.toLocaleString("ru-RU")} руб.</p>{similar.additional_work.length > 0 && <p className="mt-1 text-xs text-muted-foreground">Дополнительно: {similar.additional_work.join(", ")}</p>}</div><Button type="button" size="sm" variant="outline" className="shrink-0" onClick={() => loadSimilarEstimate(similar)} disabled={similar.lines.every((line) => draft.lines.some((current) => current.catalog_item_id === line.catalog_item_id))}><Plus className="mr-2 h-4 w-4" />Загрузить шаблон</Button></div>)}</section>}
 
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-stone-100/80 p-4 dark:bg-muted/40">
+          <div className={`flex flex-wrap items-center justify-between gap-3 rounded-xl bg-stone-100/80 p-4 dark:bg-muted/40 ${isMobile ? "hidden" : ""}`}>
             <p className="font-semibold tabular-nums">Итого по заполненным объёмам: <span className="text-xl">{total.toLocaleString("ru-RU")} руб.</span></p>
             <Button className="bg-amber-500 font-medium text-stone-950 hover:bg-amber-600" onClick={save} disabled={!canSaveAIDraft(draft.lines) || draftNeedsRefresh || isSaving}>
               {isSaving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
@@ -436,6 +588,17 @@ const AIEstimator = () => {
           />}
         </CardContent>
       </Card>}
+      {draft && isMobile && mobileStep === "estimate" && (
+        <div className="fixed inset-x-0 z-40 border-t bg-background/95 px-3 pt-2 shadow-[0_-4px_22px_-14px_rgba(0,0,0,0.35)] backdrop-blur" style={{ bottom: `calc(${keyboardInset}px + env(safe-area-inset-bottom))`, paddingBottom: "calc(0.5rem + env(safe-area-inset-bottom))" }}>
+          <div className="mx-auto flex max-w-5xl items-center gap-3">
+            <div className="min-w-0 flex-1"><p className="text-[11px] text-muted-foreground">Итого по заполненным объёмам</p><p className="truncate text-base font-semibold tabular-nums">{total.toLocaleString("ru-RU")} руб.</p></div>
+            <Button className="min-h-11 shrink-0 bg-amber-500 text-stone-950 hover:bg-amber-600" onClick={() => void save()} disabled={!canSaveAIDraft(draft.lines) || draftNeedsRefresh || isSaving}>
+              {isSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+              Сохранить
+            </Button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -79,12 +79,13 @@ const MobileLineItemCard = memo(({
           <Input
             value={localDescription}
             onChange={handleDescriptionChange}
-            className="h-10 text-sm font-medium"
+            className="h-11 text-sm font-medium"
             placeholder="Описание позиции"
             disabled={readOnly}
           />
         </div>
-        <Button variant="ghost" size="icon" className="h-10 w-10 shrink-0"
+        <Button variant="ghost" size="icon" className="h-11 w-11 shrink-0"
+          aria-label={expanded ? "Свернуть позицию" : "Редактировать позицию"}
           onClick={() => setExpanded(!expanded)}>
           {expanded ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
         </Button>
@@ -114,7 +115,7 @@ const MobileLineItemCard = memo(({
           <div className="grid grid-cols-2 gap-2">
             <FieldWithTooltip label="Тип" tooltip="Выберите: работа / материал / прочее.">
               <Select value={item.item_type} onValueChange={(v) => onUpdate(item.id, "item_type", v)} disabled={readOnly}>
-                <SelectTrigger className="h-10"><SelectValue /></SelectTrigger>
+              <SelectTrigger className="h-11"><SelectValue /></SelectTrigger>
                 <SelectContent className="z-[200] bg-popover">
                   {LINE_ITEM_TYPES.map((type) => (
                     <SelectItem key={type.value} value={type.value}>{type.label}</SelectItem>
@@ -124,7 +125,7 @@ const MobileLineItemCard = memo(({
             </FieldWithTooltip>
             <FieldWithTooltip label="Ед. изм." tooltip="Например: шт, м, м.п., час.">
               <Select value={item.unit || "шт"} onValueChange={(v) => onUpdate(item.id, "unit", v)} disabled={readOnly}>
-                <SelectTrigger className="h-10"><SelectValue /></SelectTrigger>
+              <SelectTrigger className="h-11"><SelectValue /></SelectTrigger>
                 <SelectContent className="z-[200] bg-popover">
                   {UNITS.map((unit) => (
                     <SelectItem key={unit.value} value={unit.value}>{unit.label}</SelectItem>
@@ -138,13 +139,13 @@ const MobileLineItemCard = memo(({
             <FieldWithTooltip label="Количество" tooltip="Сколько единиц работы или материала.">
               <Input type="number" inputMode="decimal" min="0" step="0.01"
                 value={localQuantity} onChange={handleQuantityChange}
-                className="h-10 text-right" disabled={readOnly} />
+                className="h-11 text-right" disabled={readOnly} />
             </FieldWithTooltip>
             {!hidePrices && (
               <FieldWithTooltip label="Цена" tooltip="Цена за одну единицу.">
                 <Input type="number" inputMode="decimal" min="0" step="0.01"
                   value={localPrice} onChange={handlePriceChange}
-                  className="h-10 text-right" disabled={readOnly} />
+                  className="h-11 text-right" disabled={readOnly} />
               </FieldWithTooltip>
             )}
           </div>
@@ -152,16 +153,17 @@ const MobileLineItemCard = memo(({
           {/* Actions */}
           {!readOnly && (
             <div className="flex gap-2 pt-2">
-              <Button variant="outline" size="sm" className="flex-1 h-10"
+              <Button variant="outline" size="sm" className="flex-1 h-11"
                 onClick={() => onEdit(item)}>
                 <Edit2 className="h-4 w-4 mr-1.5" /> Изменить
               </Button>
-              <Button variant="outline" size="sm" className="flex-1 h-10"
+              <Button variant="outline" size="sm" className="flex-1 h-11"
                 onClick={() => onDuplicate(item)}>
                 <Copy className="h-4 w-4 mr-1.5" /> Копия
               </Button>
               <Button variant="outline" size="sm"
-                className="h-10 text-destructive hover:text-destructive shrink-0 px-3"
+                className="h-11 w-11 text-destructive hover:text-destructive shrink-0 px-3"
+                aria-label={`Удалить позицию ${item.description}`}
                 onClick={() => onDelete(item.id)}>
                 <Trash2 className="h-4 w-4" />
               </Button>

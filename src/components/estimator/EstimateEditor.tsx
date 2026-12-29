@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
 import { useParams, useNavigate } from "react-router-dom";
+import { useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -11,7 +12,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { 
   ArrowLeft, 
   Save, 
@@ -27,6 +28,9 @@ import {
   Plus,
   Bot,
   Copy,
+  MoreHorizontal,
+  CloudOff,
+  Check,
 } from "lucide-react";
 import { useEstimate, useUpdateEstimate } from "@/hooks/useEstimates";
 import {
@@ -45,7 +49,9 @@ import { useToast } from "@/hooks/use-toast";
 import { getWorkerApiUrl, supabase } from "@/integrations/supabase/client";
 import { generatePDFPreviewHTML, printPDF, EstimateData, LineItemData } from "@/lib/pdfGenerator";
 import { downloadEstimatePDF, PDFEstimateData, PDFLineItem } from "@/lib/pdfDocumentGenerator";
-import { useDebounce } from "@/hooks/useDebounce";
+import { useIsMobile, useKeyboardInset } from "@/hooks/use-mobile";
+import { clearOfflineEstimateFormData, readOfflineEstimateDraft, writeOfflineEstimateDraft } from "@/lib/estimateOfflineDraft";
+import { syncOfflineEstimateDraft } from "@/hooks/useEstimates";
 import FieldWithTooltip from "./FieldWithTooltip";
 import EstimateParticipantsPanel from "./EstimateParticipantsPanel";
 import AIEstimateChangeDialog from "./AIEstimateChangeDialog";
@@ -71,11 +77,14 @@ const EstimateEditor = () => {
   }>();
   const id = routeEstimateId || projectEstimateId;
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const { toast } = useToast();
   const { data: estimate, isLoading } = useEstimate(id);
-  const updateEstimate = useUpdateEstimate();
+  const { mutateAsync: updateEstimateAsync } = useUpdateEstimate();
   const duplicateEstimate = useDuplicateEstimate();
   const { canManageEstimates, canViewPrices, canChangeStatus, isTechnician } = useUserRole();
+  const isMobile = useIsMobile(1280);
+  const keyboardInset = useKeyboardInset(isMobile);
 
   const [formData, setFormData] = useState<Partial<Estimate>>({
     client_name: "",
@@ -107,8 +116,12 @@ const EstimateEditor = () => {
   const [isCopyingMaterials, setIsCopyingMaterials] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
   const [sendDialogOpen, setSendDialogOpen] = useState(false);
-  
-  const debouncedFormData = useDebounce(formData, 800);
+  const [mobileSection, setMobileSection] = useState<"object" | "work" | "total">("object");
+  const [saveState, setSaveState] = useState<"saved" | "dirty" | "saving" | "offline" | "error">("saved");
+  const [isOnline, setIsOnline] = useState(() => typeof navigator === "undefined" || navigator.onLine);
+  const [initializedEstimateId, setInitializedEstimateId] = useState<string | null>(null);
+  const [hasOfflineConflict, setHasOfflineConflict] = useState(false);
+  const [isSyncingOffline, setIsSyncingOffline] = useState(false);
   
   type SendStatus = 'idle' | 'sending' | 'sent' | 'failed';
   const [sendStatus, setSendStatus] = useState<SendStatus>('idle');
@@ -125,7 +138,7 @@ const EstimateEditor = () => {
   const isReadOnly = isLocked || isTechnician || !canManageEstimates;
 
   useEffect(() => {
-    if (estimate) {
+    if (estimate && id && initializedEstimateId !== id) {
       setFormData({
         client_name: estimate.client_name,
         client_email: estimate.client_email || "",
@@ -149,8 +162,71 @@ const EstimateEditor = () => {
       if (estimate.status === 'sent') {
         setSendStatus('sent');
       }
+      setInitializedEstimateId(id);
     }
-  }, [estimate]);
+  }, [estimate, id, initializedEstimateId]);
+
+  useEffect(() => {
+    const updateConnectivity = () => setIsOnline(navigator.onLine);
+    window.addEventListener("online", updateConnectivity);
+    window.addEventListener("offline", updateConnectivity);
+    return () => {
+      window.removeEventListener("online", updateConnectivity);
+      window.removeEventListener("offline", updateConnectivity);
+    };
+  }, []);
+
+  useEffect(() => {
+    const onLocalDraftChange = (event: Event) => {
+      const detail = (event as CustomEvent<{ estimateId?: string; cleared?: boolean }>).detail;
+      if (!id || detail?.estimateId !== id) return;
+      if (detail.cleared) {
+        if (!readOfflineEstimateDraft(id)) {
+          setSaveState("saved");
+          setHasOfflineConflict(false);
+        }
+        return;
+      }
+      setSaveState(navigator.onLine ? "error" : "offline");
+      setHasOfflineConflict(navigator.onLine);
+    };
+    window.addEventListener("estimate-offline-draft", onLocalDraftChange);
+    return () => window.removeEventListener("estimate-offline-draft", onLocalDraftChange);
+  }, [id]);
+
+  useEffect(() => {
+    if (!id || !readOfflineEstimateDraft(id)) return;
+    setSaveState(isOnline ? "saving" : "offline");
+  }, [estimate?.id, id, isOnline]);
+
+  useEffect(() => {
+    if (!id || !isOnline) return;
+    const localDraft = readOfflineEstimateDraft(id);
+    if (!localDraft) return;
+    let active = true;
+    setIsSyncingOffline(true);
+    setSaveState("saving");
+    void syncOfflineEstimateDraft(id)
+      .then(() => {
+        if (!active) return;
+        setHasOfflineConflict(false);
+        setSaveState("saved");
+        void queryClient.invalidateQueries({ queryKey: ["estimate", id] });
+        toast({ title: "Черновик синхронизирован", description: "Изменения с устройства отправлены." });
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        setHasOfflineConflict(true);
+        setSaveState("error");
+        toast({
+          title: "Не удалось синхронизировать черновик",
+          description: error instanceof Error ? error.message : "Изменения пока сохранены на устройстве.",
+          variant: "destructive",
+        });
+      })
+      .finally(() => { if (active) setIsSyncingOffline(false); });
+    return () => { active = false; };
+  }, [id, isOnline, queryClient, toast]);
 
   useEffect(() => {
     if (!id) return;
@@ -213,22 +289,130 @@ const EstimateEditor = () => {
     }));
   }, [estimate?.total]);
 
-  const handleSave = async () => {
-    if (!id || isReadOnly) return;
-    
+  const getSavePayload = useCallback((): Partial<Estimate> => {
+    if (!isLocked) return formData;
+    return {
+      payment_method: formData.payment_method,
+      payment_recipient: formData.payment_recipient,
+    };
+  }, [formData, isLocked]);
+
+  const hasUnsavedFormChanges = useMemo(() => {
+    if (!estimate || !initializedEstimateId || initializedEstimateId !== id) return false;
+    const payload = getSavePayload();
+    return Object.entries(payload).some(([key, value]) => {
+      const currentValue = (estimate as unknown as Record<string, unknown>)[key];
+      if ((value === "" || value === null || value === undefined) && (currentValue === null || currentValue === undefined || currentValue === "")) return false;
+      return !Object.is(value, currentValue);
+    });
+  }, [estimate, getSavePayload, id, initializedEstimateId]);
+
+  const saveEstimateMetadata = useCallback(async (showFeedback = false) => {
+    if (!id || !estimate || !canManageEstimates) return false;
+    const payload = getSavePayload();
+    const localDraft = readOfflineEstimateDraft(id);
+    if (!hasUnsavedFormChanges && localDraft) {
+      if (!isOnline) {
+        setSaveState("offline");
+        if (showFeedback) toast({ title: "Черновик уже сохранён на устройстве", description: "Синхронизация начнётся после восстановления сети." });
+        return true;
+      }
+      setIsSyncingOffline(true);
+      setSaveState("saving");
+      try {
+        await syncOfflineEstimateDraft(id);
+        setHasOfflineConflict(false);
+        setSaveState("saved");
+        await queryClient.invalidateQueries({ queryKey: ["estimate", id] });
+        if (showFeedback) toast({ title: "Черновик синхронизирован" });
+        return true;
+      } catch (error) {
+        setHasOfflineConflict(true);
+        setSaveState("error");
+        if (showFeedback) toast({ title: "Не удалось синхронизировать", description: error instanceof Error ? error.message : "Изменения остались на устройстве.", variant: "destructive" });
+        return false;
+      } finally {
+        setIsSyncingOffline(false);
+      }
+    }
+    if (!hasUnsavedFormChanges) {
+      setSaveState("saved");
+      clearOfflineEstimateFormData(id);
+      return true;
+    }
+
+    writeOfflineEstimateDraft({ estimate, formData: payload, lineItems: estimate.line_items || [] });
+    if (!isOnline) {
+      setSaveState("offline");
+      if (showFeedback) toast({ title: "Сохранено на устройстве", description: "Синхронизация начнётся при восстановлении сети." });
+      return true;
+    }
+
     setIsSaving(true);
+    setSaveState("saving");
     try {
-      await updateEstimate.mutateAsync({
+      await updateEstimateAsync({
         id,
-        ...formData,
+        ...payload,
       });
-      toast({ title: "Смета сохранена" });
-    } catch (error) {
-      console.error("Save error:", error);
+      clearOfflineEstimateFormData(id);
+      setSaveState("saved");
+      if (showFeedback) toast({ title: "Смета сохранена" });
+      return true;
+    } catch {
+      setSaveState("error");
+      if (showFeedback) toast({ title: "Изменения сохранены на устройстве", description: "Не удалось отправить их на сервер. Повторим при восстановлении связи." });
+      return false;
     } finally {
       setIsSaving(false);
     }
-  };
+  }, [canManageEstimates, estimate, getSavePayload, hasUnsavedFormChanges, id, isOnline, queryClient, toast, updateEstimateAsync]);
+
+  const handleSave = useCallback(() => saveEstimateMetadata(true), [saveEstimateMetadata]);
+
+  const retryOfflineSync = useCallback(async () => {
+    if (!id || !isOnline) return;
+    setIsSyncingOffline(true);
+    setSaveState("saving");
+    try {
+      await syncOfflineEstimateDraft(id);
+      clearOfflineEstimateFormData(id);
+      setHasOfflineConflict(false);
+      setSaveState("saved");
+      await queryClient.invalidateQueries({ queryKey: ["estimate", id] });
+      toast({ title: "Черновик синхронизирован" });
+    } catch (error) {
+      setHasOfflineConflict(true);
+      setSaveState("error");
+      toast({ title: "Не удалось синхронизировать", description: error instanceof Error ? error.message : "Изменения остались на устройстве.", variant: "destructive" });
+    } finally {
+      setIsSyncingOffline(false);
+    }
+  }, [id, isOnline, queryClient, toast]);
+
+  const prepareEstimateForSending = useCallback(async () => {
+    if (!id || !isOnline || isSaving || isSyncingOffline || hasOfflineConflict || readOfflineEstimateDraft(id)) {
+      toast({
+        title: "Сначала синхронизируйте смету",
+        description: "Отправка будет доступна после сохранения всех локальных изменений.",
+        variant: "destructive",
+      });
+      return false;
+    }
+    return saveEstimateMetadata(true);
+  }, [hasOfflineConflict, id, isOnline, isSaving, isSyncingOffline, saveEstimateMetadata, toast]);
+
+  useEffect(() => {
+    if (!estimate || !id || !canManageEstimates || initializedEstimateId !== id || !hasUnsavedFormChanges || isSyncingOffline) return;
+    writeOfflineEstimateDraft({ estimate, formData: getSavePayload(), lineItems: estimate.line_items || [] });
+    if (!isOnline) {
+      setSaveState("offline");
+      return;
+    }
+    setSaveState("dirty");
+    const timer = window.setTimeout(() => { void saveEstimateMetadata(false); }, 750);
+    return () => window.clearTimeout(timer);
+  }, [canManageEstimates, estimate, getSavePayload, hasUnsavedFormChanges, id, initializedEstimateId, isOnline, isSyncingOffline, saveEstimateMetadata]);
 
   const handleSendEmailWithStatus = async () => {
     if (!id) return;
@@ -242,7 +426,11 @@ const EstimateEditor = () => {
       return;
     }
 
-    await handleSave();
+    const saved = await handleSave();
+    if (!saved || !isOnline) {
+      toast({ title: "Нет связи с сервером", description: "Смета сохранена на устройстве. Отправка станет доступна после синхронизации.", variant: "destructive" });
+      return;
+    }
     setIsSending(true);
     setSendStatus('sending');
 
@@ -421,6 +609,20 @@ const EstimateEditor = () => {
     }
   };
 
+  const saveStateLabel = {
+    saved: "Сохранено",
+    dirty: "Есть изменения",
+    saving: "Сохраняем…",
+    offline: "Сохранено на устройстве",
+    error: "Ожидает синхронизации",
+  }[saveState];
+
+  const saveStateIcon = saveState === "offline" || saveState === "error"
+    ? <CloudOff className="h-3.5 w-3.5" />
+    : saveState === "saving" || isSyncingOffline
+      ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
+      : <Check className="h-3.5 w-3.5" />;
+
   if (isLoading) {
     return (
       <div className="flex items-center justify-center h-64">
@@ -450,7 +652,7 @@ const EstimateEditor = () => {
   }
 
   return (
-    <div className="space-y-4 w-full">
+    <div className="w-full space-y-4 pb-28 xl:pb-4">
       {/* Header */}
       <div className="flex flex-col gap-3 bg-card border rounded-lg p-3 lg:p-4">
         <div className="flex items-start gap-3 min-w-0 w-full">
@@ -488,18 +690,19 @@ const EstimateEditor = () => {
             </p>
           </div>
         </div>
-        <div className="flex flex-wrap items-center justify-start lg:justify-end gap-2 w-full min-w-0">
+        <div className="hidden w-full min-w-0 flex-wrap items-center justify-start gap-2 xl:flex xl:justify-end">
           {!isReadOnly && (
             <Button variant="outline" size="sm" onClick={() => setAiChangeOpen(true)}>
               <Bot className="h-4 w-4" /><span className="hidden sm:inline ml-2">ИИ: добавить работы</span>
             </Button>
           )}
-          {!isReadOnly && (
+          {canManageEstimates && (
             <Button variant="outline" size="sm" onClick={handleSave} disabled={isSaving}>
               {isSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
-              <span className="hidden sm:inline ml-2">Сохранить</span>
+              <span className="ml-2">Сохранить</span>
             </Button>
           )}
+          <span className="flex items-center gap-1.5 px-1 text-xs text-muted-foreground" aria-live="polite">{saveStateIcon}{saveStateLabel}</span>
           <Button variant="outline" size="sm" onClick={handlePrint}>
             <Printer className="h-4 w-4" />
             <span className="hidden sm:inline ml-2">Печать</span>
@@ -524,6 +727,34 @@ const EstimateEditor = () => {
           )}
         </div>
       </div>
+
+      <nav className={`sticky top-0 z-30 grid gap-1 rounded-lg border bg-background/95 p-1 shadow-sm backdrop-blur xl:hidden ${canViewPrices ? "grid-cols-3" : "grid-cols-2"}`} aria-label="Разделы сметы">
+        {[
+          { key: "object" as const, label: "Объект" },
+          { key: "work" as const, label: "Работы" },
+          ...(canViewPrices ? [{ key: "total" as const, label: "Итог" }] : []),
+        ].map((section) => (
+          <button
+            key={section.key}
+            type="button"
+            aria-current={mobileSection === section.key ? "step" : undefined}
+            className={`min-h-11 rounded-md px-3 text-sm font-medium transition-colors ${mobileSection === section.key ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-muted"}`}
+            onClick={() => setMobileSection(section.key)}
+          >
+            {section.label}
+          </button>
+        ))}
+      </nav>
+
+      {hasOfflineConflict && (
+        <div role="alert" className="flex flex-col gap-3 rounded-lg border border-amber-400/60 bg-amber-50 p-3 text-sm text-amber-950 dark:bg-amber-950/30 dark:text-amber-100 sm:flex-row sm:items-center sm:justify-between">
+          <span className="flex items-start gap-2"><CloudOff className="mt-0.5 h-4 w-4 shrink-0" /> Есть локальные изменения. Синхронизация с сервером не завершена.</span>
+          <Button type="button" size="sm" variant="outline" className="min-h-11 shrink-0" onClick={() => void retryOfflineSync()} disabled={!isOnline || isSyncingOffline}>
+            {isSyncingOffline ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
+            {isOnline ? "Повторить синхронизацию" : "Ждём сеть"}
+          </Button>
+        </div>
+      )}
 
       {/* Locked Banner */}
       {isLocked && canManageEstimates && (
@@ -587,7 +818,7 @@ const EstimateEditor = () => {
         {/* Full-width Editor */}
         <div className="space-y-4">
           {/* Client & Settings Row */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className={`grid grid-cols-1 gap-4 lg:grid-cols-2 ${mobileSection === "object" ? "" : "hidden xl:grid"}`}>
             {/* Client Info */}
             <div className="border rounded-lg p-3 lg:p-4">
               <div className="flex items-center gap-2 mb-3">
@@ -604,7 +835,7 @@ const EstimateEditor = () => {
                     value={formData.client_name}
                     onChange={(e) => handleChange("client_name", e.target.value)}
                     placeholder="Иван Петров"
-                    className="h-8"
+                    className="h-11 xl:h-9"
                     disabled={isReadOnly}
                   />
                 </FieldWithTooltip>
@@ -617,7 +848,7 @@ const EstimateEditor = () => {
                     value={formData.client_phone}
                     onChange={(e) => handleChange("client_phone", e.target.value)}
                     placeholder="+373 777 12345"
-                    className="h-8"
+                    className="h-11 xl:h-9"
                     disabled={isReadOnly}
                   />
                 </FieldWithTooltip>
@@ -633,7 +864,7 @@ const EstimateEditor = () => {
                       value={formData.client_email}
                       onChange={(e) => handleChange("client_email", e.target.value)}
                       placeholder="client@example.com"
-                      className="h-8"
+                      className="h-11 xl:h-9"
                       disabled={isReadOnly}
                     />
                   </FieldWithTooltip>
@@ -647,7 +878,7 @@ const EstimateEditor = () => {
                     value={formData.client_address}
                     onChange={(e) => handleChange("client_address", e.target.value)}
                     placeholder="ул. Ленина, д. 1"
-                    className="h-8"
+                    className="h-11 xl:h-9"
                     disabled={isReadOnly}
                   />
                 </FieldWithTooltip>
@@ -671,7 +902,7 @@ const EstimateEditor = () => {
                       value={formData.title}
                       onChange={(e) => handleChange("title", e.target.value)}
                       placeholder="Электромонтаж квартиры"
-                      className="h-8"
+                      className="h-11 xl:h-9"
                       disabled={isReadOnly}
                     />
                   </FieldWithTooltip>
@@ -684,7 +915,7 @@ const EstimateEditor = () => {
                       onValueChange={(v) => handleChange("currency", v)}
                       disabled={isReadOnly}
                     >
-                      <SelectTrigger className="h-8">
+                      <SelectTrigger className="h-11 xl:h-9">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent className="z-[200] bg-popover">
@@ -704,7 +935,7 @@ const EstimateEditor = () => {
                       type="date"
                       value={formData.valid_until}
                       onChange={(e) => handleChange("valid_until", e.target.value)}
-                      className="h-8"
+                      className="h-11 xl:h-9"
                       disabled={isReadOnly}
                     />
                   </FieldWithTooltip>
@@ -721,7 +952,7 @@ const EstimateEditor = () => {
                       }}
                       disabled={isReadOnly || !effectiveProjectId}
                     >
-                      <SelectTrigger className="h-8">
+                      <SelectTrigger className="h-11 xl:h-9">
                         <SelectValue placeholder={effectiveProjectId ? "Выберите объект" : "Сначала назначьте проект"} />
                       </SelectTrigger>
                       <SelectContent className="z-[200] bg-popover">
@@ -747,7 +978,7 @@ const EstimateEditor = () => {
           </div>
 
           {/* Line Items */}
-          <div className="border rounded-lg p-3 lg:p-4">
+          <div className={`rounded-lg border p-3 lg:p-4 ${mobileSection === "work" ? "" : "hidden xl:block"}`}>
             <div className="flex items-center justify-between mb-2">
               <div className="flex items-center gap-2">
                 <Calculator className="h-4 w-4 text-primary" />
@@ -767,26 +998,30 @@ const EstimateEditor = () => {
 
           {/* Payment Fields - Only for managers/admins */}
           {canViewPrices && (
-            <PaymentFields
-              formData={formData}
-              onChange={handleChange}
-              estimate={estimate}
-              readOnly={isLocked}
-            />
+            <div className={mobileSection === "total" ? "" : "hidden xl:block"}>
+              <PaymentFields
+                formData={formData}
+                onChange={handleChange}
+                estimate={estimate}
+                readOnly={isLocked}
+              />
+            </div>
           )}
 
           {/* Payment Manager - visible even in locked mode */}
           {canViewPrices && (
-            <PaymentManager
-              estimate={estimate}
-              canConfirm={canManageEstimates}
-              projectId={effectiveProjectId}
-              objectId={(formData.object_id as string) || null}
-            />
+            <div className={mobileSection === "total" ? "" : "hidden xl:block"}>
+              <PaymentManager
+                estimate={estimate}
+                canConfirm={canManageEstimates}
+                projectId={effectiveProjectId}
+                objectId={(formData.object_id as string) || null}
+              />
+            </div>
           )}
 
           {/* Totals & Notes Row - Prices hidden for technicians */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className={`grid grid-cols-1 gap-4 lg:grid-cols-2 ${mobileSection === "total" ? "" : "hidden xl:grid"}`}>
             {canViewPrices && (
               <div className="border rounded-lg p-3 lg:p-4">
                 <h3 className="font-semibold text-sm mb-3">Итоговые настройки</h3>
@@ -796,7 +1031,7 @@ const EstimateEditor = () => {
                       type="number" min="0" max="100"
                       value={formData.global_discount_pct}
                       onChange={(e) => handleDiscountPctChange(parseFloat(e.target.value) || 0)}
-                      className="h-8" disabled={isReadOnly}
+                      className="h-11 xl:h-9" disabled={isReadOnly}
                     />
                   </FieldWithTooltip>
                   <FieldWithTooltip label="Скидка (сумма)" tooltip="Общая скидка на всю смету в валюте сметы.">
@@ -804,7 +1039,7 @@ const EstimateEditor = () => {
                       type="number" min="0"
                       value={formData.global_discount_amount}
                       onChange={(e) => handleDiscountAmountChange(parseFloat(e.target.value) || 0)}
-                      className="h-8" disabled={isReadOnly}
+                      className="h-11 xl:h-9" disabled={isReadOnly}
                     />
                   </FieldWithTooltip>
                   <FieldWithTooltip label="Налог %" tooltip="Процент налога на итоговую сумму.">
@@ -812,7 +1047,7 @@ const EstimateEditor = () => {
                       type="number" min="0" max="100"
                       value={formData.global_tax_pct}
                       onChange={(e) => handleChange("global_tax_pct", parseFloat(e.target.value) || 0)}
-                      className="h-8" disabled={isReadOnly}
+                      className="h-11 xl:h-9" disabled={isReadOnly}
                     />
                   </FieldWithTooltip>
                 </div>
@@ -822,7 +1057,7 @@ const EstimateEditor = () => {
                       type="number" min="0" max="100"
                       value={formData.deposit_pct}
                       onChange={(e) => handleDepositPctChange(parseFloat(e.target.value) || 0)}
-                      className="h-8" disabled={isReadOnly}
+                      className="h-11 xl:h-9" disabled={isReadOnly}
                     />
                   </FieldWithTooltip>
                   <FieldWithTooltip label="Предоплата (сумма)" tooltip="Требуемая сумма предоплаты в валюте сметы." bold>
@@ -830,7 +1065,7 @@ const EstimateEditor = () => {
                       type="number" min="0"
                       value={formData.deposit_amount}
                       onChange={(e) => handleDepositAmountChange(parseFloat(e.target.value) || 0)}
-                      className="h-8" disabled={isReadOnly}
+                      className="h-11 xl:h-9" disabled={isReadOnly}
                     />
                   </FieldWithTooltip>
                   <div />
@@ -841,14 +1076,14 @@ const EstimateEditor = () => {
                       type="number" min="0"
                       value={formData.extra_fees}
                       onChange={(e) => handleChange("extra_fees", parseFloat(e.target.value) || 0)}
-                      className="h-8" disabled={isReadOnly}
+                      className="h-11 xl:h-9" disabled={isReadOnly}
                     />
                   </FieldWithTooltip>
                   <FieldWithTooltip label="Описание" tooltip="Описание дополнительных расходов.">
                     <Input
                       value={formData.extra_fees_description}
                       onChange={(e) => handleChange("extra_fees_description", e.target.value)}
-                      placeholder="Выезд" className="h-8" disabled={isReadOnly}
+                      placeholder="Выезд" className="h-11 xl:h-9" disabled={isReadOnly}
                     />
                   </FieldWithTooltip>
                 </div>
@@ -877,23 +1112,36 @@ const EstimateEditor = () => {
         </div>
 
       </div>
-      {/* Mobile Sticky Action Bar */}
-      <div className="xl:hidden sticky bottom-0 left-0 right-0 bg-background/95 backdrop-blur border-t p-3 -mx-3 -mb-3 flex gap-2 z-20 shadow-[0_-2px_10px_rgba(0,0,0,0.08)]">
-        {!isReadOnly && (
-          <Button variant="outline" size="sm" className="h-11 flex-1" onClick={handleSave} disabled={isSaving}>
-            {isSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
-            <span className="ml-1.5">Сохранить</span>
-          </Button>
-        )}
-        <Button variant="outline" size="sm" className="h-11" onClick={handleDownloadPDF} disabled={isDownloading}>
-          {isDownloading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
-        </Button>
-        {canManageEstimates && (
-          <Button size="sm" className="h-11 flex-1" onClick={() => setSendDialogOpen(true)}>
-            <Mail className="h-4 w-4" />
-            <span className="ml-1.5">Отправить</span>
-          </Button>
-        )}
+      {/* Unified mobile action dock */}
+      <div
+        className="fixed inset-x-0 z-40 border-t bg-background/95 px-3 pt-2 shadow-[0_-4px_22px_-14px_rgba(0,0,0,0.35)] backdrop-blur xl:hidden"
+        style={{ bottom: `calc(${keyboardInset}px + env(safe-area-inset-bottom))`, paddingBottom: "calc(0.5rem + env(safe-area-inset-bottom))" }}
+      >
+        <div className="mx-auto flex max-w-5xl items-center gap-2">
+          <div className="min-w-0 flex-1">
+            {canViewPrices && <p className="truncate text-sm font-semibold tabular-nums">{Number(estimate.total || 0).toLocaleString("ru-RU")} {CURRENCIES.find((currency) => currency.code === estimate.currency)?.symbol || estimate.currency}</p>}
+            <p className={`flex items-center gap-1 truncate text-[11px] ${saveState === "error" ? "text-destructive" : "text-muted-foreground"}`} aria-live="polite">{saveStateIcon}{saveStateLabel}</p>
+          </div>
+          {canManageEstimates && (
+            <Button className="min-h-11 shrink-0" onClick={() => void handleSave()} disabled={isSaving || isSyncingOffline || (!hasUnsavedFormChanges && saveState === "saved")}>
+              {isSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+              <span>{saveState === "offline" ? "Сохранить черновик" : "Сохранить"}</span>
+            </Button>
+          )}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="outline" size="icon" className="min-h-11 min-w-11 shrink-0" aria-label="Другие действия со сметой"><MoreHorizontal className="h-5 w-5" /></Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" side="top" className="mb-2 min-w-56">
+              {!isReadOnly && <DropdownMenuItem className="min-h-11" onClick={() => setAiChangeOpen(true)}><Bot className="mr-2 h-4 w-4" /> ИИ: добавить работы</DropdownMenuItem>}
+              <DropdownMenuItem className="min-h-11" onClick={handlePrint}><Printer className="mr-2 h-4 w-4" /> Печать</DropdownMenuItem>
+              <DropdownMenuItem className="min-h-11" onClick={() => void handleDownloadPDF()}><Download className="mr-2 h-4 w-4" /> Скачать PDF</DropdownMenuItem>
+              {canManageEstimates && canViewPrices && <DropdownMenuItem className="min-h-11" onClick={() => void handleCopyClientMessage()}><Copy className="mr-2 h-4 w-4" /> Текст для клиента</DropdownMenuItem>}
+              {canManageEstimates && <DropdownMenuItem className="min-h-11" onClick={() => setSendDialogOpen(true)}><Mail className="mr-2 h-4 w-4" /> Отправить смету</DropdownMenuItem>}
+              {hasOfflineConflict && <DropdownMenuItem className="min-h-11 text-destructive" onClick={() => setMobileSection("work")}><CloudOff className="mr-2 h-4 w-4" /> Проверить локальные изменения</DropdownMenuItem>}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
       </div>
       {/* Send Estimate Dialog */}
       <SendEstimateDialog
@@ -901,6 +1149,7 @@ const EstimateEditor = () => {
         onOpenChange={setSendDialogOpen}
         estimateId={id!}
         clientEmail={formData.client_email || estimate.client_email || ""}
+        onBeforeSend={prepareEstimateForSending}
       />
     </div>
   );

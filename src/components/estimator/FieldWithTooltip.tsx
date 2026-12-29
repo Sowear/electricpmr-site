@@ -24,7 +24,7 @@ interface FieldWithTooltipProps {
 }
 
 const FieldWithTooltip = ({ label, tooltip, required, children, className, bold }: FieldWithTooltipProps) => {
-  const isMobile = useIsMobile();
+  const isMobile = useIsMobile(1280);
 
   const tooltipIcon = (
     <span className="inline-flex items-center justify-center w-4 h-4 rounded-full text-muted-foreground hover:text-foreground cursor-help transition-colors">

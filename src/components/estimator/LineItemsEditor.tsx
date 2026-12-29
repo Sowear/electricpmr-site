@@ -271,7 +271,7 @@ const LineItemRow = memo(({
       )}
       <TableCell className="w-[70px] p-2">
         {!readOnly && (
-          <div className="flex gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+          <div className="flex gap-0.5 opacity-70 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100">
             <Button variant="ghost" size="icon" className="h-7 w-7"
               onClick={() => onEdit(item)} title="Редактировать">
               <Edit2 className="h-3.5 w-3.5" />
@@ -316,7 +316,7 @@ const LineItemsEditor = memo(({ estimateId, lineItems, readOnly, hidePrices }: L
 
   const [presetToEdit, setPresetToEdit] = useState<LineItemPreset | null>(null);
 
-  const isMobile = useIsMobile();
+  const isMobile = useIsMobile(1280);
   
   const {
     data: presets,
@@ -426,13 +426,13 @@ const LineItemsEditor = memo(({ estimateId, lineItems, readOnly, hidePrices }: L
   return (
     <div className="space-y-3">
       {/* Quick Actions - Desktop */}
-      {!isMobile && !readOnly && (
-        <div className="flex flex-wrap gap-2 sticky top-[72px] bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/80 z-20 py-2 -mt-2 border-b">
-          <Button variant="default" size="sm" onClick={handleAddEmpty} disabled={addLineItem.isPending}>
+      {!readOnly && (
+        <div className={`z-20 -mt-2 flex flex-wrap gap-2 border-b bg-background/95 py-2 backdrop-blur supports-[backdrop-filter]:bg-background/80 ${isMobile ? "" : "sticky top-[72px]"}`}>
+          <Button variant="default" size={isMobile ? "default" : "sm"} className={isMobile ? "min-h-11" : ""} onClick={handleAddEmpty} disabled={addLineItem.isPending}>
             <Plus className="h-4 w-4 mr-1.5" />
             Добавить
           </Button>
-          <Button variant="outline" size="sm" onClick={() => setPresetsOpen(true)}>
+          <Button variant="outline" size={isMobile ? "default" : "sm"} className={isMobile ? "min-h-11" : ""} onClick={() => setPresetsOpen(true)}>
             <Search className="h-4 w-4 mr-1.5" />
             Из каталога
           </Button>
@@ -514,35 +514,22 @@ const LineItemsEditor = memo(({ estimateId, lineItems, readOnly, hidePrices }: L
         </div>
       )}
 
-      {/* Mobile: Sticky bottom CTA */}
-      {isMobile && !readOnly && (
-        <div className="sticky bottom-0 left-0 right-0 bg-background border-t p-3 -mx-3 -mb-3 flex gap-2 z-10 shadow-[0_-2px_10px_rgba(0,0,0,0.1)]">
-          <Button className="flex-1 h-11" onClick={handleAddEmpty} disabled={addLineItem.isPending}>
-            <Plus className="h-4 w-4 mr-1.5" /> Добавить
-          </Button>
-          <Button variant="outline" className="h-11" onClick={() => setPresetsOpen(true)}>
-            <Search className="h-4 w-4 mr-1.5" /> Каталог
-          </Button>
-          <span className="self-center text-sm text-muted-foreground tabular-nums px-2">{itemCount}</span>
-        </div>
-      )}
-
       {/* Presets Dialog */}
       <Dialog open={presetsOpen} onOpenChange={setPresetsOpen}>
-        <DialogContent className="w-[96vw] max-w-[1400px] h-[88vh] flex flex-col p-0 gap-0">
-          <DialogHeader className="px-6 py-4 border-b shrink-0">
+        <DialogContent className="flex h-[90dvh] max-h-[90dvh] w-[96vw] max-w-[1400px] flex-col gap-0 overflow-hidden p-0">
+          <DialogHeader className="shrink-0 border-b px-4 py-4 sm:px-6">
             <DialogTitle>Каталог услуг</DialogTitle>
           </DialogHeader>
           <Tabs defaultValue="search" className="flex-1 flex flex-col min-h-0">
-            <TabsList className="mx-6 mt-4 shrink-0">
+            <TabsList className="mx-4 mt-3 w-max max-w-[calc(100vw-2rem)] shrink-0 overflow-x-auto sm:mx-6 sm:mt-4">
               <TabsTrigger value="search">Поиск</TabsTrigger>
               <TabsTrigger value="manage">Управление</TabsTrigger>
             </TabsList>
-            <TabsContent value="search" className="flex-1 min-h-0 px-6 pb-6 mt-4 overflow-hidden">
+            <TabsContent value="search" className="mt-3 flex-1 min-h-0 overflow-hidden px-4 pb-4 sm:mt-4 sm:px-6 sm:pb-6">
               <div className="h-full flex flex-col">
                 <PresetSearch
                   presets={presets || []}
-                  maxResults={5}
+                  maxResults={isMobile ? undefined : 5}
                   isLoading={presetsLoading}
                   isError={presetsError}
                   errorMessage={presetsErrorObject instanceof Error ? presetsErrorObject.message : undefined}
@@ -555,7 +542,7 @@ const LineItemsEditor = memo(({ estimateId, lineItems, readOnly, hidePrices }: L
                 />
               </div>
             </TabsContent>
-            <TabsContent value="manage" className="px-6 pb-6 mt-4 overflow-auto">
+            <TabsContent value="manage" className="mt-3 overflow-auto px-4 pb-4 sm:mt-4 sm:px-6 sm:pb-6">
               <div className="text-center py-8">
                 <p className="text-muted-foreground mb-4">Управление пресетами</p>
                 <Button onClick={() => setPresetManagerOpen(true)}>

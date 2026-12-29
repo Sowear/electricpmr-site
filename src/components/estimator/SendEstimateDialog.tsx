@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -14,17 +14,20 @@ import {
 import { Mail, Send, Loader2, Users, Wrench, AlertTriangle } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
+import { readOfflineEstimateDraft } from "@/lib/estimateOfflineDraft";
 
 interface SendEstimateDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   estimateId: string;
   clientEmail?: string;
+  onBeforeSend?: () => Promise<boolean>;
 }
 
-const SendEstimateDialog = ({ open, onOpenChange, estimateId, clientEmail }: SendEstimateDialogProps) => {
+const SendEstimateDialog = ({ open, onOpenChange, estimateId, clientEmail, onBeforeSend }: SendEstimateDialogProps) => {
   const { toast } = useToast();
   const [sending, setSending] = useState(false);
+  const [isOnline, setIsOnline] = useState(() => typeof navigator === "undefined" || navigator.onLine);
 
   const [toClient, setToClient] = useState(true);
   const [toManager, setToManager] = useState(true);
@@ -33,9 +36,28 @@ const SendEstimateDialog = ({ open, onOpenChange, estimateId, clientEmail }: Sen
   const [customEmails, setCustomEmails] = useState("mmxxnon@gmail.com");
   const [message, setMessage] = useState("");
 
+  useEffect(() => {
+    const updateConnectivity = () => setIsOnline(navigator.onLine);
+    window.addEventListener("online", updateConnectivity);
+    window.addEventListener("offline", updateConnectivity);
+    return () => {
+      window.removeEventListener("online", updateConnectivity);
+      window.removeEventListener("offline", updateConnectivity);
+    };
+  }, []);
+
   const handleSend = async () => {
+    if (!isOnline) {
+      toast({ title: "Нет подключения к сети", description: "Отправка станет доступна после восстановления связи.", variant: "destructive" });
+      return;
+    }
     setSending(true);
     try {
+      if (!onBeforeSend && readOfflineEstimateDraft(estimateId)) {
+        toast({ title: "Сначала синхронизируйте смету", description: "Откройте редактор и отправьте локальные изменения на сервер.", variant: "destructive" });
+        return;
+      }
+      if (onBeforeSend && !(await onBeforeSend())) return;
       const emails = customEmails
         .split(",")
         .map((e) => e.trim())
@@ -73,7 +95,7 @@ const SendEstimateDialog = ({ open, onOpenChange, estimateId, clientEmail }: Sen
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="max-h-[90dvh] w-[calc(100%-1rem)] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <Send className="h-5 w-5" />
@@ -127,10 +149,11 @@ const SendEstimateDialog = ({ open, onOpenChange, estimateId, clientEmail }: Sen
           {/* Custom emails */}
           <div>
             <label className="text-sm font-medium mb-1 block">Дополнительные email (через запятую)</label>
-            <Input
+              <Input
               value={customEmails}
               onChange={(e) => setCustomEmails(e.target.value)}
               placeholder="email1@example.com, email2@example.com"
+                className="min-h-11"
             />
           </div>
 
@@ -141,7 +164,8 @@ const SendEstimateDialog = ({ open, onOpenChange, estimateId, clientEmail }: Sen
               value={message}
               onChange={(e) => setMessage(e.target.value)}
               placeholder="Добавьте сообщение к смете..."
-              rows={2}
+              rows={3}
+              className="min-h-20"
             />
           </div>
 
@@ -156,10 +180,10 @@ const SendEstimateDialog = ({ open, onOpenChange, estimateId, clientEmail }: Sen
         </div>
 
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>Отмена</Button>
-          <Button onClick={handleSend} disabled={sending}>
+          <Button variant="outline" className="min-h-11" onClick={() => onOpenChange(false)}>Отмена</Button>
+          <Button className="min-h-11" onClick={handleSend} disabled={sending || !isOnline}>
             {sending ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : <Send className="h-4 w-4 mr-2" />}
-            Отправить
+            {!isOnline ? "Нет сети" : "Отправить"}
           </Button>
         </DialogFooter>
       </DialogContent>
